@@ -60,7 +60,7 @@
 **使用边界**：`browse` 用于“列出目录内容”“看看目录下有哪些文件”等直接子项清单需求，以及基于该清单的筛选或后续批量操作。用户说“搜索 xx”“在 xx 目录搜索 yy”时优先使用 `search`；指定目录时传入 `--parent-fid`，目录 FID 未知时先用 `search --search-type dir --keyword "<目录名>" --stdout-only` 定位。不要因为提到目录、类型或后缀就先调用 `browse`，也不要用 `browse` 加本地文件名筛选替代搜索。
 
 ```bash
-node scripts/quark-drive.cjs browse \
+scripts/quark-drive browse \
   [--parent-fid "<FOLDER_FID>"] \
   [--page-size <1-100>] \
   [--all] \
@@ -92,7 +92,7 @@ node scripts/quark-drive.cjs browse \
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs create-folder --dir-path <DIR_PATH> [--parent-fid <PDIR_FID>]
+scripts/quark-drive create-folder --dir-path <DIR_PATH> [--parent-fid <PDIR_FID>]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -150,7 +150,7 @@ node scripts/quark-drive.cjs create-folder --dir-path <DIR_PATH> [--parent-fid <
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs move <FID1> [FID2...] --target-fid <TARGET_FID>
+scripts/quark-drive move <FID1> [FID2...] --target-fid <TARGET_FID>
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |

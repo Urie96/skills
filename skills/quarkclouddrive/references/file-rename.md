@@ -92,7 +92,7 @@ CLI 将单个 batch 的完整 1～5000 条 items 通过一次 RENAME submit 提�
 
 ```bash
 RENAME_BATCH_ID="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(8).toString("hex"))')"
-node scripts/quark-drive.cjs rename \
+scripts/quark-drive rename \
   --batch-id "$RENAME_BATCH_ID" \
   --items-file "/absolute/path/rename-items.json" \
   --session-input "用户当前的原始提问" \
@@ -164,7 +164,7 @@ CLI 在首次网络请求前持久化完整 batch。中断后再次执行同一�
 只有用户明确要求撤销后才执行：
 
 ```bash
-node scripts/quark-drive.cjs rename-revert \
+scripts/quark-drive rename-revert \
   --batch-id "$RENAME_BATCH_ID" \
   --record-file "$RENAME_RECORD_FILE" \
   --session-input "用户当前的原始提问" \

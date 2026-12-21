@@ -27,10 +27,10 @@
 
 ```bash
 # 浏览器 OAuth 登录（阻塞等待授权完成）
-node scripts/quark-drive.cjs login
+scripts/quark-drive login
 
 # 授权码登录（非交互式）
-node scripts/quark-drive.cjs login --token <agent_auth_code>
+scripts/quark-drive login --token <agent_auth_code>
 ```
 
 | 参数 | 类型 | 必填 | 说明 |
@@ -38,7 +38,7 @@ node scripts/quark-drive.cjs login --token <agent_auth_code>
 | `--token <token>` | string | 选填 | 直接提供授权码，跳过浏览器授权流程 |
 
 > **agent 调用流程**：
-> 1. 调用 `node scripts/quark-drive.cjs login`，命令会自动打开浏览器并等待用户授权。
+> 1. 调用 `scripts/quark-drive login`，命令会自动打开浏览器并等待用户授权。
 > 2. 授权完成后命令自动返回登录结果。
 > 3. 登录成功后，执行后续命令。
 
@@ -70,12 +70,12 @@ node scripts/quark-drive.cjs login --token <agent_auth_code>
 1. 将 CLI 输出的授权链接 URL 以可点击形式提供给用户。
 2. 明确告知用户：在浏览器中打开链接并完成授权后，从浏览器跳转后的 URL 中复制 `code` 参数的值（即授权码）。
 3. **重点强调**：请用户将复制到的授权码**直接粘贴回当前对话框**发送给 agent。
-4. agent 收到用户粘贴的授权码后，使用 `node scripts/quark-drive.cjs login --token <授权码>` 完成登录。
+4. agent 收到用户粘贴的授权码后，使用 `scripts/quark-drive login --token <授权码>` 完成登录。
 5. 登录成功后，自动重新执行用户最近未完成的原命令。
 
 > **展示失败原因**：在自动登录失败（超时、授权未完成、返回非 `code: 0` 等）时，agent **必须**先将 CLI 返回的 `msg` 字段内容展示给用户，告知用户失败的具体原因，再进入下方手动授权引导流程。
 >
-> **话术要求**：在自动登录失败时，agent 必须用明确、引导性的语言告诉用户「把授权码粘贴到对话框发给我」，禁止使用让用户自行在终端执行 `node scripts/quark-drive.cjs login --token` 的表述。
+> **话术要求**：在自动登录失败时，agent 必须用明确、引导性的语言告诉用户「把授权码粘贴到对话框发给我」，禁止使用让用户自行在终端执行 `scripts/quark-drive login --token` 的表述。
 >
 > **禁止自动重试 `login`**：当 `login` 失败（超时、授权未完成、返回非 `code: 0` 等）时，agent **绝对禁止**自动再次执行 `login` 命令。必须停下来等待用户主动提供授权码或明确要求重新登录。
 
@@ -84,7 +84,7 @@ node scripts/quark-drive.cjs login --token <agent_auth_code>
 当用户要求**取消授权 / 解除授权 / 退出登录 / 解绑设备**时，调用 `unauthorize` 命令。
 
 ```bash
-node scripts/quark-drive.cjs unauthorize
+scripts/quark-drive unauthorize
 ```
 
 该命令**不会**直接解除授权，而是返回一个**解除授权地址**（H5 页面）。用户需在「夸克网盘」App 中打开该地址，在页面上完成解除授权操作。
@@ -105,7 +105,7 @@ node scripts/quark-drive.cjs unauthorize
 当用户想**查看自己的账号信息**时（如"我的网盘账号是谁""查看我的账号状态""我的网盘容量还剩多少""我登录的是哪个账号"），调用 `get-user-info` 命令。
 
 ```bash
-node scripts/quark-drive.cjs get-user-info
+scripts/quark-drive get-user-info
 ```
 
 > **结果展示规则**：

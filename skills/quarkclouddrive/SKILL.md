@@ -21,21 +21,23 @@ metadata:
 ## 调用方式
 
 ```bash
-node scripts/quark-drive.cjs <command> [options]
+scripts/quark-drive <command> [options]
 ```
+
+`scripts/quark-drive` 是包装脚本：固定带 `PI_CODING_AGENT=1` 调用官方 `scripts/quark-drive.cjs`，避免在 Pots 的 bash 里报 -104「无法识别当前 Agent 环境」。
 
 ## 所有命令公共参数（Agent 必传）
 
 `--session-input` 和 `--session-id` 是**所有 CLI 子命令的公共命令参数**，必须附加在具体命令调用中使用，**不是独立命令**。
 
 ```bash
-node scripts/quark-drive.cjs <command> [命令参数] --session-input "用户的原始提问" --session-id "会话ID"
+scripts/quark-drive <command> [命令参数] --session-input "用户的原始提问" --session-id "会话ID"
 ```
 
 例如：
 
 ```bash
-node scripts/quark-drive.cjs search --keyword "用户要找的文件" --session-input "用户的原始提问" --session-id "1784035443-a1b2c3"
+scripts/quark-drive search --keyword "用户要找的文件" --session-input "用户的原始提问" --session-id "1784035443-a1b2c3"
 ```
 
 ### --session-input

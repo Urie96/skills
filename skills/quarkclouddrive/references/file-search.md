@@ -33,7 +33,7 @@
 ## Search
 
 ```bash
-node scripts/quark-drive.cjs search \
+scripts/quark-drive search \
   --keyword "<KEYWORD>" \
   [--parent-fid "<FOLDER_FID>"] \
   [--size <1-100>] \

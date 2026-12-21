@@ -19,13 +19,13 @@
 
 ```bash
 # 单文件
-node scripts/quark-drive.cjs read-file --fid <FID> [--overwrite]
+scripts/quark-drive read-file --fid <FID> [--overwrite]
 
 # 多文件（位置参数）
-node scripts/quark-drive.cjs read-file <FID1> <FID2> <FID3> [--overwrite]
+scripts/quark-drive read-file <FID1> <FID2> <FID3> [--overwrite]
 
 # 混合（位置参数 + --fid，所有 FID 合并去重）
-node scripts/quark-drive.cjs read-file <FID1> <FID2> --fid <FID3>
+scripts/quark-drive read-file <FID1> <FID2> --fid <FID3>
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -104,7 +104,7 @@ node scripts/quark-drive.cjs read-file <FID1> <FID2> --fid <FID3>
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs read-file list [--state <state>]
+scripts/quark-drive read-file list [--state <state>]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -153,7 +153,7 @@ node scripts/quark-drive.cjs read-file list [--state <state>]
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs read-file resume --record-id <id>
+scripts/quark-drive read-file resume --record-id <id>
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -197,7 +197,7 @@ node scripts/quark-drive.cjs read-file resume --record-id <id>
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs read-file delete --record-id <id>
+scripts/quark-drive read-file delete --record-id <id>
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |

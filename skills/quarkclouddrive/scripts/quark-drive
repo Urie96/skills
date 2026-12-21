@@ -1,0 +1,4 @@
+#!/bin/sh
+# 包装官方 quark-drive.cjs：Pots 的 bash 里没有 PI_CODING_AGENT，脚本会报 -104
+# 无法识别当前 Agent 环境；这里固定以 pi 环境运行（登录态也是 pi）。
+PI_CODING_AGENT=1 exec node "$(dirname "$0")/quark-drive.cjs" "$@"

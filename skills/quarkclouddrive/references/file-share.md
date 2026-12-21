@@ -13,7 +13,7 @@
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs share <FID1> [FID2...] [--title <TITLE>] [--url-type <NUMBER>] [--expired-type <NUMBER>]
+scripts/quark-drive share <FID1> [FID2...] [--title <TITLE>] [--url-type <NUMBER>] [--expired-type <NUMBER>]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -102,7 +102,7 @@ node scripts/quark-drive.cjs share <FID1> [FID2...] [--title <TITLE>] [--url-typ
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs get-share-update-list [--page <正整数>] [--size <1-50的正整数>]
+scripts/quark-drive get-share-update-list [--page <正整数>] [--size <1-50的正整数>]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -186,7 +186,7 @@ node scripts/quark-drive.cjs get-share-update-list [--page <正整数>] [--size 
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs get-share-update-files --url <URL> [--page <NUMBER>]
+scripts/quark-drive get-share-update-files --url <URL> [--page <NUMBER>]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -196,7 +196,7 @@ node scripts/quark-drive.cjs get-share-update-files --url <URL> [--page <NUMBER>
 
 ```bash
 # 公开分享
-node scripts/quark-drive.cjs get-share-update-files --url "https://pan.quark.cn/s/abc123" --session-input "用户原始提问" --session-id "1784035443-a1b2c3"
+scripts/quark-drive get-share-update-files --url "https://pan.quark.cn/s/abc123" --session-input "用户原始提问" --session-id "1784035443-a1b2c3"
 ```
 
 #### 成功出参
@@ -284,7 +284,7 @@ node scripts/quark-drive.cjs get-share-update-files --url "https://pan.quark.cn/
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs share-detail --url <URL> [--page <NUMBER>] [--size <NUMBER>] [--pdir-fid <FID>]
+scripts/quark-drive share-detail --url <URL> [--page <NUMBER>] [--size <NUMBER>] [--pdir-fid <FID>]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -369,7 +369,7 @@ node scripts/quark-drive.cjs share-detail --url <URL> [--page <NUMBER>] [--size 
 #### 入参
 
 ```bash
-node scripts/quark-drive.cjs share-search --url <URL> --keyword <KEYWORD> [--page <NUMBER>] [--size <NUMBER>]
+scripts/quark-drive share-search --url <URL> --keyword <KEYWORD> [--page <NUMBER>] [--size <NUMBER>]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |

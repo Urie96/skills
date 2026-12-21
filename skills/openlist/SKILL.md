@@ -29,6 +29,7 @@ python3 scripts/openlist.py doctor     # 每次开始前跑一次，确认 token
 | 命令 | 用途 |
 |---|---|
 | `ls PATH [--filter kw] [--refresh] [--sort name\|size\|time] [--dirs-first]` | 浏览目录；一次拉全量，保持服务端顺序（与 web ui 一致） |
+| `search KEYWORD [--parent DIR] [--scope 0\|1\|2] [--page N] [--size N]` | 按文件名搜索（服务端 `search_index` 必须开启，且索引已建） |
 | `stat PATH` | 单文件详情，含可直接访问的 `raw_url` |
 | `mounts` | 所有挂载点、驱动、状态、磁盘根目录（admin） |
 | `copy SRC... --to DIR` | 复制；`--watch` 顺带看进度 |

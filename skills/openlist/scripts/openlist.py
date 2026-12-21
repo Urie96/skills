@@ -234,6 +234,24 @@ def cmd_ls(args):
     print(f"\n{shown} entries under {path}")
 
 
+def cmd_search(args):
+    parent = norm(args.parent)
+    data = call("/api/fs/search", {"parent": parent, "keywords": args.keyword, "scope": args.scope, "page": args.page, "per_page": args.size})
+    items = data.get("content") or []
+    total = data.get("total", len(items))
+    if args.json:
+        print(json.dumps({"parent": parent, "keyword": args.keyword, "total": total, "content": items}, ensure_ascii=False, indent=2))
+        return
+    if not items:
+        print("(no matches)")
+        return
+    for o in items:
+        p = (o["parent"].rstrip("/") or "") + "/" + o["name"]
+        kind = "d" if o["is_dir"] else "-"
+        size = "-" if o["is_dir"] else human(o["size"])
+        print(f"{kind} {size:>9}  {p}")
+    print(f"\n{len(items)} shown, {total} total matches (page {args.page}, size {args.size})")
+
 def cmd_stat(args):
     obj = get_obj(args.path)
     if obj is None:
@@ -446,7 +464,10 @@ def cmd_task_action(args):
     last = None
     for kind in kinds:
         try:
-            call(f"/api/task/{kind}/{args.action}", {"tid": args.tid} if args.action != "clear_some" else None)
+            if args.action == "clear_some":
+                call(f"/api/task/{kind}/{args.action}", None, method="POST")
+            else:
+                call(f"/api/task/{kind}/{args.action}?tid={urllib.parse.quote(args.tid)}", None, method="POST")
             print(f"{args.action} {args.tid} ({kind})")
             return
         except ApiError as exc:
@@ -491,6 +512,13 @@ def main(argv=None):
         help="server (default, same order as the web ui), name, size, or modified time",
     )
     p.add_argument("--dirs-first", action="store_true", help="group directories above files")
+
+    p = sub.add_parser("search", help="search files by name (needs search_index enabled on the server)")
+    p.add_argument("keyword")
+    p.add_argument("--parent", default="/", help="directory to search under")
+    p.add_argument("--scope", type=int, choices=[0, 1, 2], default=0, help="0 all, 1 dirs, 2 files")
+    p.add_argument("--page", type=int, default=1)
+    p.add_argument("--size", type=int, default=100)
 
     p = sub.add_parser("stat", help="show one object, including raw_url")
     p.add_argument("path")

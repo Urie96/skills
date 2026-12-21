@@ -21,7 +21,7 @@
 根据分享链接的 `pwd_id` 调用 `getSaveAsDir`，获取该链接上次转存使用的目录。该命令不获取 stoken，也不接收提取码参数。
 
 ```bash
-node scripts/quark-drive.cjs get-share-saved-dir --url <URL>
+scripts/quark-drive get-share-saved-dir --url <URL>
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -45,11 +45,11 @@ node scripts/quark-drive.cjs get-share-saved-dir --url <URL>
 
 ```bash
 # 用户查看更新文件后，只选择 file1 和 file2 存入上次转存目录
-node scripts/quark-drive.cjs get-share-saved-dir --url "https://pan.quark.cn/s/abc123" --session-input "用户原始提问" --session-id "1784035443-a1b2c3"
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123" --fid-list file1,file2 --to-pdir-fid dir123 --session-input "用户原始提问" --session-id "1784035443-a1b2c3"
+scripts/quark-drive get-share-saved-dir --url "https://pan.quark.cn/s/abc123" --session-input "用户原始提问" --session-id "1784035443-a1b2c3"
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123" --fid-list file1,file2 --to-pdir-fid dir123 --session-input "用户原始提问" --session-id "1784035443-a1b2c3"
 
 # get-share-saved-dir 无返回或失败：不指定目录，仍继续转存选中文件
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123" --fid-list file1,file2 --session-input "用户原始提问" --session-id "1784035443-a1b2c3"
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123" --fid-list file1,file2 --session-input "用户原始提问" --session-id "1784035443-a1b2c3"
 ```
 
 失败时使用以下本地错误码兜底；接口返回有效 `errno` 或错误信息时优先透传：
@@ -67,7 +67,7 @@ node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123" --fid-
 当用户要把已转存分享中的新增文件继续存入网盘时，使用独立命令：
 
 ```bash
-node scripts/quark-drive.cjs saveas-update --url <URL>
+scripts/quark-drive saveas-update --url <URL>
 ```
 
 该命令不接收提取码参数，先调用 `getShareDetail` 获取 stoken；仅当分享详情没有返回有效 stoken 时，才按链接中的 `pwd_id` 调用 `/open/v1/share/saved/stoken` 兜底获取。取得令牌后，命令会自动找到上次转存目录并仅转存新增内容。禁止为它补充目录或文件列表参数。
@@ -76,10 +76,10 @@ node scripts/quark-drive.cjs saveas-update --url <URL>
 
 ```bash
 # 链接从未转存：无法检测更新，首次保存必须使用 saveas
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123"
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123"
 
 # 同一链接已经转存过，用户随后要求只保存新增内容：使用 saveas-update
-node scripts/quark-drive.cjs saveas-update --url "https://pan.quark.cn/s/abc123"
+scripts/quark-drive saveas-update --url "https://pan.quark.cn/s/abc123"
 
 ```
 
@@ -122,7 +122,7 @@ node scripts/quark-drive.cjs saveas-update --url "https://pan.quark.cn/s/abc123"
 ## 入参
 
 ```bash
-node scripts/quark-drive.cjs saveas --url <URL> [--fid-list <FIDS>] [--to-pdir-path <PATH>] [--passcode <CODE>]
+scripts/quark-drive saveas --url <URL> [--fid-list <FIDS>] [--to-pdir-path <PATH>] [--passcode <CODE>]
 ```
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
@@ -146,22 +146,22 @@ node scripts/quark-drive.cjs saveas --url <URL> [--fid-list <FIDS>] [--to-pdir-p
 
 ```bash
 # 最简用法：转存整个分享链接（默认行为，无需指定目录参数）
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123"
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123"
 
 # 转存到指定路径
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123" --to-pdir-path "/我的文件/下载"
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123" --to-pdir-path "/我的文件/下载"
 
 # 转存指定文件（不指定目录）
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123" --fid-list fid1,fid2
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123" --fid-list fid1,fid2
 
 # 带提取码的私密分享链接（提取码在 URL 中）
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123?pwd=abcd"
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123?pwd=abcd"
 
 # 带提取码的私密分享链接（通过 --passcode 参数传入）
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123" --passcode "abcd"
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123" --passcode "abcd"
 
 # 显式使用 --save-all（效果等同于不传）
-node scripts/quark-drive.cjs saveas --url "https://pan.quark.cn/s/abc123" --save-all
+scripts/quark-drive saveas --url "https://pan.quark.cn/s/abc123" --save-all
 ```
 
 ## 成功出参
