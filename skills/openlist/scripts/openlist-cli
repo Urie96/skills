@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """OpenList CLI: browse, copy/move, remove, and watch task progress.
 
-Stdlib only. Config comes from the environment:
-  OPENLIST_URL         server base url   (default https://openlist.lubui.com:8443)
-  OPENLIST_TOKEN       api token         (required, admin token can read storage mappings)
-  OPENLIST_LOCAL_ROOT  writable root for copy/move targets (default /local)
+Settings resolve from the environment first (OPENLIST_URL, OPENLIST_TOKEN), then
+from ~/.config/openlist-cli/config.json (or $OPENLIST_CONFIG). A missing token
+raises NeedsSetup, whose message says to run the setup command.
 
-Exit codes: 0 ok, 1 a task failed, 2 usage/config, 3 api error.
+Stdlib only. Exit codes: 0 ok, 1 a task failed, 2 usage/config, 3 api error.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -48,11 +48,61 @@ def die(msg, code=2):
     sys.exit(code)
 
 
+class NeedsSetup(Exception):
+    pass
+
+
+def config_path():
+    override = os.environ.get("OPENLIST_CONFIG")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg, "openlist-cli", "config.json")
+
+
+def read_config(strict=False):
+    path = config_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ApiError("config", "config", f"cannot read config {path}: {exc}")
+        return {}
+    if not isinstance(cfg, dict):
+        if strict:
+            raise ApiError("config", "config", f"config {path} must contain a JSON object")
+        return {}
+    return cfg
+
+
+def resolve_settings(require=True):
+    """Return (base_url, token, url_source, token_source); raise NeedsSetup when unset."""
+    cfg = read_config(strict=require)
+    env_url = (os.environ.get("OPENLIST_URL") or "").strip()
+    env_token = (os.environ.get("OPENLIST_TOKEN") or "").strip()
+    if env_url:
+        base, url_source = env_url, "env OPENLIST_URL"
+    elif cfg.get("url"):
+        base, url_source = cfg["url"], "config"
+    else:
+        base, url_source = DEFAULT_URL, "default"
+    base = base.rstrip("/")
+    if env_token:
+        token, token_source = env_token, "env OPENLIST_TOKEN"
+    elif cfg.get("token"):
+        token, token_source = cfg["token"].strip(), "config"
+    else:
+        token, token_source = "", None
+    if require and not token:
+        raise NeedsSetup()
+    return base, token, url_source, token_source
+
+
 def config():
-    base = (os.environ.get("OPENLIST_URL") or DEFAULT_URL).rstrip("/")
-    token = (os.environ.get("OPENLIST_TOKEN") or "").strip()
-    if not token:
-        die("OPENLIST_TOKEN is not set")
+    base, token, _, _ = resolve_settings(require=True)
     return base, token
 
 
@@ -80,6 +130,10 @@ def human(n):
 
 def call(path, data=None, method=None, timeout=60):
     base, token = config()
+    return call_at(base, token, path, data=data, method=method, timeout=timeout)
+
+
+def call_at(base, token, path, data=None, method=None, timeout=60):
     url = base + path
     body = None
     headers = {"Authorization": token}
@@ -120,6 +174,87 @@ def list_dir(path, refresh=False):
     so per_page=0 (which it treats as "no limit") is both simpler and no slower."""
     data = call("/api/fs/list", {"path": norm(path), "page": 1, "per_page": 0, "refresh": refresh})
     return data.get("content") or []
+
+
+# ---------------------------------------------------------------- settings
+
+
+def cmd_config(args):
+    base, token, url_source, token_source = resolve_settings(require=False)
+    value = {
+        "config_path": config_path(),
+        "config_exists": os.path.isfile(config_path()),
+        "url": base,
+        "url_source": url_source,
+        "token_set": bool(token),
+        "token_source": token_source,
+    }
+    if args.json:
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return
+    print(f"config   {value['config_path']} ({'exists' if value['config_exists'] else 'missing'})")
+    print(f"server   {base}  (from {url_source})")
+    print(f"token    {'set' if token else 'not set'}  (from {token_source or '-'})")
+
+
+def cmd_setup(args):
+    url = (args.url or os.environ.get("OPENLIST_URL") or "").strip()
+    if not url:
+        if sys.stdin.isatty():
+            url = input("OpenList URL: ").strip()
+        else:
+            raise ApiError("setup", "usage", "no URL: pass --url, set OPENLIST_URL, or run setup interactively")
+    if not url:
+        raise ApiError("setup", "usage", "URL cannot be empty")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    url = url.rstrip("/")
+    token = None
+    if args.token_stdin:
+        token = sys.stdin.read().strip()
+    if not token:
+        token = (os.environ.get("OPENLIST_TOKEN") or "").strip()
+    if not token:
+        if sys.stdin.isatty():
+            import getpass
+            token = getpass.getpass("OPENLIST_TOKEN: ").strip()
+        else:
+            raise ApiError(
+                "setup", "usage",
+                "no token: set OPENLIST_TOKEN, pipe it with --token-stdin, or run setup interactively",
+            )
+    if not token:
+        raise ApiError("setup", "usage", "token cannot be empty")
+    # Verify before saving so a typo does not leave a broken config behind.
+    me = call_at(url, token, "/api/me")
+    path = config_path()
+    cfg = read_config(strict=False)
+    cfg.update({"url": url, "token": token})
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    tmp = path + ".tmp-%d" % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    value = {
+        "saved": path,
+        "url": url,
+        "token_saved": True,
+        "user": me.get("username"),
+        "role": me.get("role"),
+    }
+    if args.json:
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return
+    print(f"saved    {path}")
+    print(f"server   {url}")
+    print(f"user     {me.get('username')} (id={me.get('id')}, role={me.get('role')})")
 
 
 # ---------------------------------------------------------------- commands
@@ -494,12 +629,24 @@ def main(argv=None):
     # --json is accepted before or after the subcommand
     want_json = "--json" in argv
     argv = [a for a in argv if a != "--json"]
-    parser = argparse.ArgumentParser(prog="openlist.py", description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(prog="openlist-cli", description=__doc__.splitlines()[0])
     parser.add_argument("--json", action="store_true", help="machine readable output")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("doctor", help="check token, server and local root mapping")
     sub.add_parser("mounts", help="list storage mounts with their on-disk root (admin)")
+    sub.add_parser("config", help="show the resolved URL and whether a token is configured")
+
+    sp = sub.add_parser(
+        "setup",
+        help="verify and save URL + token to ~/.config/openlist-cli/config.json",
+        description="Verify and save the OpenList URL and API token. The URL comes from --url, "
+                    "OPENLIST_URL, or an interactive prompt. The token comes from --token-stdin, "
+                    "OPENLIST_TOKEN, or an interactive prompt (no echo).",
+    )
+    sp.add_argument("--url", help="OpenList base URL (default: OPENLIST_URL env or prompt)")
+    sp.add_argument("--token-stdin", action="store_true",
+                    help="read the token from stdin instead of env or prompt")
 
     p = sub.add_parser("ls", help="list a directory")
     p.add_argument("path", nargs="?", default="/")
@@ -566,6 +713,18 @@ def main(argv=None):
     args.func = getattr(args, "func", None) or globals()["cmd_" + args.cmd]
     try:
         return args.func(args) or 0
+    except NeedsSetup:
+        print(
+            "OpenList CLI is not configured yet (no token in the environment or config file). "
+            "Use the setup command below to configure it, then retry the original command:\n",
+            file=sys.stderr,
+        )
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                parser.parse_args(["setup", "--help"])
+        except SystemExit:
+            pass
+        return 2
     except ApiError as exc:
         print(f"api error: {exc}", file=sys.stderr)
         return 3

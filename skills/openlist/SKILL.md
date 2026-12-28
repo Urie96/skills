@@ -5,21 +5,12 @@ description: 浏览 OpenList 文件，下载网盘文件到本地（/local），
 
 # OpenList 文件浏览与搬运
 
-一个 CLI 覆盖全部操作：`scripts/openlist.py`（纯标准库，无需安装依赖）。
+一个 CLI 覆盖全部操作：`scripts/openlist-cli`（纯标准库，无需安装依赖）。
 
-## 环境
-
-| 变量 | 说明 | 默认 |
-|---|---|---|
-| `OPENLIST_TOKEN` | API token，必须已在环境里；权限位不足时写操作会 403 | 无（必需） |
-| `OPENLIST_URL` | 服务器地址 | `https://openlist.lubui.com:8443` |
-| `OPENLIST_LOCAL_ROOT` | copy/move 允许写入的根，防止误往网盘写 | `/local` |
-
-命令都在 skill 目录下跑：
+下面 `openlist-cli` 指的就是 `scripts/openlist-cli`（按完整路径调用）。连接设置由它自己处理：直接跑就行。某条命令在 stderr 说还没配置时，那条消息会告诉你怎么用 `setup` 命令。不要读、也不要打印配置文件或 token。
 
 ```bash
-cd ~/.agents/skills/openlist
-python3 scripts/openlist.py doctor     # 每次开始前跑一次，确认 token、挂载和磁盘映射
+scripts/openlist-cli doctor     # 每次开始前跑一次，确认 token、挂载和磁盘映射
 ```
 
 `doctor` 除了校验 token，还会把 `OPENLIST_LOCAL_ROOT` 对应的**服务器磁盘路径**打出来（读 `/api/admin/storage/list` 的 `root_folder_path`）。所以当用户问「/local 里的文件在机器上哪个目录」时，答案就是 `doctor` / `mounts` 输出的那一行，不需要登录机器去看。
@@ -45,14 +36,14 @@ python3 scripts/openlist.py doctor     # 每次开始前跑一次，确认 token
 **看东西**
 
 ```bash
-python3 scripts/openlist.py ls /kk/电影 --filter 4k
-python3 scripts/openlist.py stat "/kk/电影/xxx.mkv"
+scripts/openlist-cli ls /kk/电影 --filter 4k
+scripts/openlist-cli stat "/kk/电影/xxx.mkv"
 ```
 
 **搬东西到本地**
 
 ```bash
-python3 scripts/openlist.py copy "/kk/我的扫描件/其他" --to /local/下载 --mkdir --watch
+scripts/openlist-cli copy "/kk/我的扫描件/其他" --to /local/下载 --mkdir --watch
 ```
 
 大文件或整个目录用 `--watch` 会一直阻塞到传完；如果用户只是想「先排上队，我一会儿看」，就不加 `--watch`，只把任务 id 报回来。目录会拆成每个文件一个子任务，`tasks` 里出现多条是正常的。
@@ -60,8 +51,8 @@ python3 scripts/openlist.py copy "/kk/我的扫描件/其他" --to /local/下载
 **查进度**
 
 ```bash
-python3 scripts/openlist.py tasks              # 快照
-python3 scripts/openlist.py tasks --watch      # 跟到全部结束
+scripts/openlist-cli tasks              # 快照
+scripts/openlist-cli tasks --watch      # 跟到全部结束
 ```
 
 进度条长这样，含速度、ETA、当前阶段：
@@ -88,6 +79,6 @@ copy  [############--------]  61.4%  1.2GB/1.9GB  38.4MB/s  eta 18s  uploading  
 - **删除不可恢复**：`rm --yes` 直接调 `fs/remove`，没有回收站（部分网盘驱动内部有，但不要指望）。目录必须先删空再删目录，脚本不会递归。
 - **写 `/local` 之外要显式放行**：默认护栏会拦下，这是有意的——往夸克这类网盘写既慢又可能触发风控。
 - **网盘限速与风控**：夸克非会员很慢，大文件偶发断流；一次别塞太多并发大文件。
-- **token 只在环境变量里**：不要 `echo $OPENLIST_TOKEN`，也不要写进命令历史或输出。
+- **token 在配置文件里**：不要 `cat`/`echo` 配置文件或 token，也不要写进命令历史或输出。
 
 需要手搓 curl、查端点细节或状态码映射时看 `references/api.md`。
