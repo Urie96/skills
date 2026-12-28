@@ -5,12 +5,16 @@ description: 浏览 OpenList 文件，下载网盘文件到本地（/local），
 
 # OpenList 文件浏览与搬运
 
-一个 CLI 覆盖全部操作：`scripts/openlist-cli`（纯标准库，无需安装依赖）。
+命令都用完整路径执行：
 
-下面 `openlist-cli` 指的就是 `scripts/openlist-cli`（按完整路径调用）。连接设置由它自己处理：直接跑就行。某条命令在 stderr 说还没配置时，那条消息会告诉你怎么用 `setup` 命令。不要读、也不要打印配置文件或 token。
+```
+<skill-dir>/scripts/openlist-cli <command> [options]
+```
+
+下面的 `openlist-cli` 即指这个可执行脚本，按完整路径调用。脚本只使用 Python 3 标准库，无需安装依赖。CLI 自己处理连接配置：直接跑就行。某条命令在 stderr 说还没配置时，那条消息会告诉你怎么用 `setup` 命令。**不要读取或打印配置文件和 token 文件。**
 
 ```bash
-scripts/openlist-cli doctor     # 每次开始前跑一次，确认 token、挂载和磁盘映射
+openlist-cli doctor     # 每次开始前跑一次，确认 token、挂载和磁盘映射
 ```
 
 `doctor` 除了校验 token，还会把 `OPENLIST_LOCAL_ROOT` 对应的**服务器磁盘路径**打出来（读 `/api/admin/storage/list` 的 `root_folder_path`）。所以当用户问「/local 里的文件在机器上哪个目录」时，答案就是 `doctor` / `mounts` 输出的那一行，不需要登录机器去看。
@@ -36,14 +40,14 @@ scripts/openlist-cli doctor     # 每次开始前跑一次，确认 token、挂�
 **看东西**
 
 ```bash
-scripts/openlist-cli ls /kk/电影 --filter 4k
-scripts/openlist-cli stat "/kk/电影/xxx.mkv"
+openlist-cli ls /quark/电影 --filter 4k
+openlist-cli stat "/quark/电影/xxx.mkv"
 ```
 
 **搬东西到本地**
 
 ```bash
-scripts/openlist-cli copy "/kk/我的扫描件/其他" --to /local/下载 --mkdir --watch
+openlist-cli copy "/quark/我的扫描件/其他" --to /local/下载 --mkdir --watch
 ```
 
 大文件或整个目录用 `--watch` 会一直阻塞到传完；如果用户只是想「先排上队，我一会儿看」，就不加 `--watch`，只把任务 id 报回来。目录会拆成每个文件一个子任务，`tasks` 里出现多条是正常的。
@@ -51,21 +55,21 @@ scripts/openlist-cli copy "/kk/我的扫描件/其他" --to /local/下载 --mkdi
 **查进度**
 
 ```bash
-scripts/openlist-cli tasks              # 快照
-scripts/openlist-cli tasks --watch      # 跟到全部结束
+openlist-cli tasks              # 快照
+openlist-cli tasks --watch      # 跟到全部结束
 ```
 
 进度条长这样，含速度、ETA、当前阶段：
 
 ```
-copy  [############--------]  61.4%  1.2GB/1.9GB  38.4MB/s  eta 18s  uploading  copy [/kk](/电影/a.mkv) to [/local](/下载)
+copy  [############--------]  61.4%  1.2GB/1.9GB  38.4MB/s  eta 18s  uploading  copy [/quark](/电影/a.mkv) to [/local](/下载)
 ```
 
 `--watch` 退出码：全部成功 0，有失败/取消 1，超时 1。成功后会打印每个任务的终态、总字节数和耗时。
 
 ## 汇报时带上这些
 
-- 源和目标的完整路径（`/kk/...` → `/local/...`）
+- 源和目标的完整路径（`/quark/...` → `/local/...`）
 - 任务 id，以及终态（`succeeded` / `failed` 及 error）
 - 实际传输大小和耗时
 - 失败时：如果是夸克，先 `retry` 一次（服务端会重新取直链，直链几分钟过期很常见），仍失败再报给用户
