@@ -1,0 +1,1098 @@
+#!/usr/bin/env python3
+"""Papiro document archive CLI (standard library only).
+
+Settings resolve from the environment first (PAPIRO_URL, PAPIRO_TOKEN,
+PAPIRO_TOKEN_FILE), then from ~/.config/papiro-cli/config.json (or $PAPIRO_CONFIG).
+Commands print Markdown to stdout (raw JSON with --json); errors go to stderr.
+"""
+
+import argparse
+import contextlib
+import json
+import mimetypes
+import os
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+TIMEOUT = 120
+UPLOAD_TIMEOUT = 600
+DEFAULT_OUT_DIR = os.path.join(tempfile.gettempdir(), "papiro")
+
+
+class PapiroError(Exception):
+    pass
+
+
+class NeedsSetup(Exception):
+    pass
+
+
+class Client:
+    def __init__(self, base_url, token):
+        self.base = base_url.rstrip("/")
+        self.token = token
+
+    def url(self, path, params=None):
+        url = self.base + path
+        if params:
+            clean = {}
+            for k, v in params.items():
+                if v is None:
+                    continue
+                if isinstance(v, bool):
+                    v = "true" if v else "false"
+                clean[k] = v
+            if clean:
+                url += ("&" if "?" in url else "?") + urllib.parse.urlencode(clean)
+        return url
+
+    def request(self, method, path, params=None, body=None, data=None,
+                headers=None, timeout=TIMEOUT, raw=False):
+        h = {"Authorization": "Bearer " + self.token, "Accept": "application/json, */*"}
+        if headers:
+            h.update(headers)
+        payload = data
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            h["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url(path, params), data=payload, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                content = res.read()
+                status = res.status
+                resp_headers = res.headers
+        except urllib.error.HTTPError as e:
+            content = e.read()
+            msg = None
+            try:
+                parsed = json.loads(content.decode("utf-8", "replace"))
+                if isinstance(parsed, dict):
+                    msg = parsed.get("error") or parsed.get("message")
+            except Exception:
+                pass
+            if not msg:
+                msg = content.decode("utf-8", "replace").strip()[:500] or e.reason
+            if e.code == 401:
+                msg += " (invalid or expired token)"
+            elif e.code == 403:
+                msg += " (token may be read-only or lack permission)"
+            raise PapiroError("HTTP %s: %s" % (e.code, msg))
+        except urllib.error.URLError as e:
+            raise PapiroError("cannot reach %s: %s" % (self.base, e.reason))
+        if raw:
+            return content, resp_headers, status
+        if status == 204 or not content:
+            return None
+        try:
+            return json.loads(content.decode("utf-8"))
+        except Exception:
+            return {"raw": content.decode("utf-8", "replace")}
+
+
+def config_path():
+    override = os.environ.get("PAPIRO_CONFIG")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg, "papiro-cli", "config.json")
+
+
+def read_config(strict=False):
+    path = config_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        if strict:
+            raise PapiroError("cannot read config %s: %s" % (path, e))
+        return {}
+    if not isinstance(cfg, dict):
+        if strict:
+            raise PapiroError("config %s must contain a JSON object" % path)
+        return {}
+    return cfg
+
+
+def resolve_settings(args, require=True):
+    cfg = read_config(strict=require)
+    url = url_source = token = token_source = None
+    override = getattr(args, "url_override", None)
+    if override:
+        url, url_source = override, "--url"
+    elif os.environ.get("PAPIRO_URL"):
+        url, url_source = os.environ["PAPIRO_URL"], "env PAPIRO_URL"
+    elif cfg.get("url"):
+        url, url_source = cfg["url"], "config"
+    if os.environ.get("PAPIRO_TOKEN"):
+        token, token_source = os.environ["PAPIRO_TOKEN"], "env PAPIRO_TOKEN"
+    elif os.environ.get("PAPIRO_TOKEN_FILE"):
+        token_source = "env PAPIRO_TOKEN_FILE"
+        try:
+            with open(os.path.expanduser(os.environ["PAPIRO_TOKEN_FILE"]), "r", encoding="utf-8") as f:
+                token = f.read().strip()
+        except OSError as e:
+            if require:
+                raise PapiroError("cannot read PAPIRO_TOKEN_FILE: %s" % e)
+    elif cfg.get("token"):
+        token, token_source = cfg["token"], "config"
+    if require and (not url or not token):
+        raise NeedsSetup()
+    return url, url_source, token, token_source
+
+
+def load_client(args):
+    url, _, token, _ = resolve_settings(args, require=True)
+    if not url.startswith(("http://", "https://")):
+        url = "http://" + url
+    return Client(url, token)
+
+
+def clean_path(path):
+    return "/".join(p.strip() for p in (path or "").split("/") if p.strip())
+
+
+def out(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def emit(args, value, markdown):
+    if getattr(args, "json", False):
+        out(value)
+    else:
+        print(markdown.rstrip("\n"))
+
+
+# ── markdown rendering ───────────────────────────────────────────────────────
+
+def one_line(s):
+    return " ".join(str(s or "").split())
+
+
+def n_docs(n):
+    return "%d %s" % (n, "doc" if n == 1 else "docs")
+
+
+def n_pages(n):
+    return "%d %s" % (n, "page" if n == 1 else "pages")
+
+
+def fmt_size(n):
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return str(n)
+    if n >= 1 << 20:
+        return "%.1f MB" % (n / (1 << 20))
+    if n >= 1 << 10:
+        return "%.1f KB" % (n / (1 << 10))
+    return "%d B" % n
+
+
+def md_doc_block(doc):
+    lines = ["### #%s · %s" % (doc["id"], one_line(doc.get("title")) or "(untitled)")]
+    info = []
+    if doc.get("date"):
+        info.append("Date: %s" % doc["date"])
+    if doc.get("folder"):
+        info.append("Folder: %s" % doc["folder"])
+    if doc.get("correspondent"):
+        info.append("Correspondent: %s" % doc["correspondent"])
+    if doc.get("document_type"):
+        info.append("Type: %s" % doc["document_type"])
+    if doc.get("pages"):
+        info.append("Pages: %s" % doc["pages"])
+    if doc.get("is_private"):
+        info.append("Private")
+    if info:
+        lines.append("- " + " · ".join(info))
+    if doc.get("tags"):
+        lines.append("- Tags: " + ", ".join(doc["tags"]))
+    if doc.get("summary"):
+        lines.append("- Summary: " + one_line(doc["summary"]))
+    if doc.get("snippet"):
+        lines.append("- Match: " + one_line(doc["snippet"]))
+    return "\n".join(lines)
+
+
+def md_doc_detail(doc):
+    lines = ["# #%s · %s" % (doc["id"], one_line(doc.get("title")) or "(untitled)"), ""]
+    info = []
+    if doc.get("date"):
+        info.append("Date: %s" % doc["date"])
+    if doc.get("folder"):
+        info.append("Folder: %s" % doc["folder"])
+    if doc.get("correspondent"):
+        info.append("Correspondent: %s" % doc["correspondent"])
+    if doc.get("document_type"):
+        info.append("Type: %s" % doc["document_type"])
+    if info:
+        lines.append("- " + " · ".join(info))
+    if doc.get("tags"):
+        lines.append("- Tags: " + ", ".join(doc["tags"]))
+    file_info = []
+    if doc.get("file_name"):
+        file_info.append(str(doc["file_name"]))
+    if doc.get("mime_type"):
+        file_info.append(str(doc["mime_type"]))
+    if doc.get("size") is not None:
+        file_info.append(fmt_size(doc["size"]))
+    if doc.get("pages"):
+        file_info.append(n_pages(doc["pages"]))
+    if file_info:
+        lines.append("- File: " + " · ".join(file_info))
+    if doc.get("summary"):
+        lines.append("- Summary: " + one_line(doc["summary"]))
+    if doc.get("notes") is not None:
+        notes = doc.get("notes") or []
+        if notes:
+            lines.append("- Notes:")
+            for n in notes:
+                when = (" (%s)" % n["created"]) if n.get("created") else ""
+                lines.append("  - %s%s" % (one_line(n.get("text")), when))
+        else:
+            lines.append("- Notes: none")
+    if doc.get("custom_fields"):
+        lines.append("- Custom fields: " + json.dumps(doc["custom_fields"], ensure_ascii=False))
+    if doc.get("added_note"):
+        n = doc["added_note"]
+        lines.append("- Note added: %s" % one_line(n.get("text")))
+    return "\n".join(lines)
+
+
+def md_search(res, args):
+    docs = res.get("documents", [])
+    total = res.get("total", len(docs))
+    start = args.offset + 1 if docs else 0
+    end = args.offset + len(docs)
+    head = "# Search results"
+    if docs:
+        head += " — %d total, showing %d–%d" % (total, start, end)
+    else:
+        head += " — 0 total"
+    if not docs:
+        return head + "\n\nNo matching documents."
+    parts = [head, ""]
+    parts.append("\n\n".join(md_doc_block(d) for d in docs))
+    if end < total:
+        parts += ["", "_More results: rerun with --offset %d --limit %d._" % (end, args.limit)]
+    return "\n".join(parts)
+
+
+def md_browse(res, args):
+    where = res.get("folder")
+    lines = ["# Browse: %s" % (where if where else "top level (root folders and unfiled documents)"), ""]
+    if res.get("parent"):
+        lines.append("- Parent: %s" % res["parent"])
+        lines.append("")
+    subs = res.get("subfolders", [])
+    lines.append("## Subfolders (%d)" % len(subs))
+    if subs:
+        lines += ["- `%s` (%s)" % (s["path"], n_docs(s["documents"])) for s in subs]
+    else:
+        lines.append("_No subfolders._")
+    lines.append("")
+    docs = res.get("documents", [])
+    total = res.get("documents_total", len(docs))
+    if docs:
+        lines.append("## Documents — %d total, showing %d–%d" % (total, args.offset + 1, args.offset + len(docs)))
+        lines.append("")
+        lines.append("\n\n".join(md_doc_block(d) for d in docs))
+    else:
+        lines.append("## Documents (0 total)")
+        lines.append("")
+        lines.append("_No documents here._")
+    if res.get("documents_have_more"):
+        lines += ["", "_More documents: rerun with --offset %d --limit %d._" % (args.offset + len(docs), args.limit)]
+    return "\n".join(lines)
+
+
+def md_metadata(value):
+    lines = ["# Papiro metadata"]
+    specs = [("Tags", "tags"), ("Correspondents", "correspondents"),
+             ("Document types", "document_types"), ("Folders", "folders")]
+    for heading, key in specs:
+        items = value.get(key, [])
+        lines += ["", "## %s (%d)" % (heading, len(items))]
+        if not items:
+            lines.append("_None._")
+            continue
+        if key == "folders":
+            for x in items:
+                lines.append("- `%s` (%s)" % (x["path"], n_docs(x["documents"])))
+        else:
+            for x in items:
+                extra = " (inbox)" if x.get("inbox") else ""
+                lines.append("- %s — %s%s" % (x["name"], n_docs(x["documents"]), extra))
+    return "\n".join(lines)
+
+
+def md_file(value):
+    return "\n".join([
+        "# Document #%s file" % value["document_id"],
+        "",
+        "- Title: %s" % one_line(value.get("title")),
+        "- Variant: %s" % value["variant"],
+        "- Type: %s · %s" % (value["mime_type"], fmt_size(value["bytes"])),
+        "",
+        "Saved to:",
+        "",
+        "`%s`" % value["path"],
+    ])
+
+
+def md_page(value):
+    return "\n".join([
+        "# Document #%s — page %s" % (value["document_id"], value["page"]),
+        "",
+        "Saved %s (%s) to:" % (value["mime_type"], fmt_size(value["bytes"])),
+        "",
+        "`%s`" % value["path"],
+    ])
+
+
+def md_upload(value):
+    lines = ["# Upload result", "", "## Jobs"]
+    for j in value.get("jobs", []):
+        line = "- Job %s · %s: %s" % (j.get("id"), j.get("filename"), j.get("status"))
+        if j.get("doc_id"):
+            line += " → document #%s" % j["doc_id"]
+        if j.get("error") and j.get("status") == "failed":
+            line += " — %s" % one_line(j["error"])
+        lines.append(line)
+    docs = value.get("documents", [])
+    if docs:
+        lines += ["", "## Documents (%d)" % len(docs), ""]
+        lines.append("\n\n".join(md_doc_block(d) for d in docs))
+    return "\n".join(lines)
+
+
+def md_kv(value, indent=""):
+    lines = []
+    for k, v in value.items():
+        if isinstance(v, dict):
+            lines.append("%s- %s:" % (indent, k))
+            lines.extend(md_kv(v, indent + "  "))
+        elif isinstance(v, list):
+            lines.append("%s- %s: %s" % (indent, k, json.dumps(v, ensure_ascii=False)))
+        elif v is None:
+            lines.append("%s- %s: none" % (indent, k))
+        elif isinstance(v, bool):
+            lines.append("%s- %s: %s" % (indent, k, "yes" if v else "no"))
+        else:
+            lines.append("%s- %s: %s" % (indent, k, v))
+    return lines
+
+
+def md_status(value):
+    return "\n".join(["# Papiro status", ""] + md_kv(value))
+
+
+def md_config(value):
+    return "\n".join([
+        "# Papiro config",
+        "",
+        "- Config path: `%s`" % value["config_path"],
+        "- Config file exists: %s" % ("yes" if value["config_exists"] else "no"),
+        "- URL: %s%s" % (value.get("url") or "not set",
+                          (" (from %s)" % value["url_source"]) if value.get("url_source") else ""),
+        "- Token: %s%s" % ("set" if value["token_set"] else "not set",
+                           (" (from %s)" % value["token_source"]) if value.get("token_source") else ""),
+    ])
+
+
+def md_setup(value):
+    return "\n".join([
+        "# Papiro setup complete",
+        "",
+        "- Saved: `%s`" % value["saved"],
+        "- URL: %s" % value["url"],
+        "- Token saved: %s" % ("yes" if value["token_saved"] else "no"),
+    ])
+
+
+# ── metadata lookup ──────────────────────────────────────────────────────────
+
+LABEL_PATHS = {
+    "tag": "/api/tags",
+    "correspondent": "/api/correspondents",
+    "doctype": "/api/doctypes",
+}
+
+
+class Metadata:
+    def __init__(self, c):
+        self.c = c
+        self._cache = {}
+
+    def labels(self, kind, refresh=False):
+        if refresh or kind not in self._cache:
+            self._cache[kind] = self.c.request("GET", LABEL_PATHS[kind]) or []
+        return self._cache[kind]
+
+    def folders(self, refresh=False):
+        if refresh or "folders" not in self._cache:
+            self._cache["folders"] = self.c.request("GET", "/api/folders") or []
+        return self._cache["folders"]
+
+    def label_by_id(self, kind):
+        return {x["id"]: x["name"] for x in self.labels(kind)}
+
+    def folder_by_id(self):
+        return {x["id"]: x["path"] for x in self.folders()}
+
+    def find_label(self, kind, name):
+        name = name.strip()
+        for x in self.labels(kind):
+            if x["name"].casefold() == name.casefold():
+                return x
+        return None
+
+    def require_label(self, kind, name):
+        found = self.find_label(kind, name)
+        if found:
+            return found["id"]
+        valid = ", ".join(x["name"] for x in self.labels(kind)) or "(none yet)"
+        raise PapiroError("unknown %s %r; available: %s" % (kind, name, valid))
+
+    def ensure_label(self, kind, name):
+        name = name.strip()
+        if not name:
+            raise PapiroError("%s name cannot be empty" % kind)
+        found = self.find_label(kind, name)
+        if found:
+            return found["id"]
+        try:
+            created = self.c.request("POST", LABEL_PATHS[kind], body={"name": name})
+        except PapiroError:
+            # Race or a case-sensitive duplicate: look again before giving up.
+            found = self.find_label(kind, name)
+            if found:
+                return found["id"]
+            raise
+        self.labels(kind, refresh=True)
+        return created["id"]
+
+    def find_folder(self, path):
+        path = clean_path(path)
+        for f in self.folders():
+            if f["path"].casefold() == path.casefold():
+                return f
+        valid = ", ".join(f["path"] for f in self.folders()) or "(no folders)"
+        raise PapiroError("unknown folder %r; available: %s" % (path, valid))
+
+    def ensure_folder(self, path):
+        path = clean_path(path)
+        if not path:
+            raise PapiroError("folder path cannot be empty")
+        parent = None
+        so_far = []
+        for part in path.split("/"):
+            so_far.append(part)
+            cur_path = "/".join(so_far)
+            existing = next(
+                (f for f in self.folders()
+                 if f["path"].casefold() == cur_path.casefold()),
+                None,
+            )
+            if existing:
+                parent = existing["id"]
+                continue
+            created = self.c.request(
+                "POST", "/api/folders", body={"name": part, "parent_id": parent}
+            )
+            self.folders(refresh=True)
+            parent = created["id"]
+        return parent
+
+
+def normalize_doc(d, meta):
+    tags = meta.label_by_id("tag")
+    people = meta.label_by_id("correspondent")
+    types = meta.label_by_id("doctype")
+    folders = meta.folder_by_id()
+    doc = {
+        "id": d["id"],
+        "title": d.get("title"),
+        "date": d.get("created"),
+        "added": d.get("added"),
+        "modified": d.get("modified"),
+        "pages": d.get("pages"),
+        "file_name": d.get("original_name"),
+        "mime_type": d.get("mime"),
+        "size": d.get("size"),
+        "correspondent": people.get(d.get("correspondent_id")),
+        "document_type": types.get(d.get("doctype_id")),
+        "folder": folders.get(d.get("folder_id")),
+        "tags": [tags[t] for t in d.get("tags", []) if t in tags],
+        "summary": d.get("summary"),
+        "is_private": d.get("is_private"),
+        "has_archive": d.get("has_archive"),
+    }
+    if d.get("snippet") is not None:
+        doc["snippet"] = d["snippet"].replace("\x01", "**").replace("\x02", "**")
+    return doc
+
+
+def retrieve_doc(c, meta, doc_id):
+    d = c.request("GET", "/api/documents/%s" % doc_id)
+    return d
+
+
+# ── commands ─────────────────────────────────────────────────────────────────
+
+def cmd_search(args):
+    c = load_client(args)
+    meta = Metadata(c)
+    params = {
+        "q": args.query,
+        "tags": None,
+        "correspondent": None,
+        "doctype": None,
+        "folder": None,
+        "direct": None,
+        "from": args.from_date,
+        "to": args.to_date,
+        "inbox": True if args.inbox else None,
+        "trash": True if args.trash else None,
+        "sort": args.sort,
+        "order": args.order,
+        "limit": min(max(args.limit, 1), 200),
+        "offset": max(args.offset, 0),
+    }
+    if args.tags:
+        tag_names = [t.strip() for t in args.tags.split(",") if t.strip()]
+        ids = [str(meta.require_label("tag", t)) for t in tag_names]
+        params["tags"] = ",".join(ids)
+    if args.correspondent:
+        params["correspondent"] = meta.require_label("correspondent", args.correspondent)
+    if args.document_type:
+        params["doctype"] = meta.require_label("doctype", args.document_type)
+    if args.folder:
+        params["folder"] = meta.find_folder(args.folder)["id"]
+    res = c.request("GET", "/api/documents", params=params)
+    items = [normalize_doc(x, meta) for x in res.get("items", [])]
+    value = {"total": res.get("total", len(items)), "documents": items}
+    emit(args, value, md_search(value, args))
+
+
+def cmd_browse(args):
+    c = load_client(args)
+    meta = Metadata(c)
+    folders = meta.folders()
+    ids = {f["id"] for f in folders}
+    by_id = {f["id"]: f for f in folders}
+    roots = [f for f in folders if f["parent_id"] not in ids]
+    here = None
+    if args.folder:
+        here = meta.find_folder(args.folder)
+        subfolders = [f for f in folders if f["parent_id"] == here["id"]]
+    else:
+        subfolders = roots
+    limit = min(max(args.limit, 1), 200)
+    offset = max(args.offset, 0)
+    if here is None:
+        doc_params = {"folder": 0, "direct": True, "sort": "added", "order": "desc",
+                      "limit": limit, "offset": offset}
+    else:
+        doc_params = {"folder": here["id"], "direct": True, "sort": "added",
+                      "order": "desc", "limit": limit, "offset": offset}
+    docs = c.request("GET", "/api/documents", params=doc_params) or {}
+    items = [normalize_doc(x, meta) for x in docs.get("items", [])]
+    total = docs.get("total", len(items))
+    parent = None
+    if here and here.get("parent_id") in by_id:
+        parent = by_id[here["parent_id"]]["path"]
+    value = {
+        "folder": here["path"] if here else None,
+        "parent": parent,
+        "subfolders": [
+            {"path": f["path"], "name": f["name"], "documents": f["document_count"]}
+            for f in subfolders
+        ],
+        "documents": items,
+        "documents_total": total,
+        "documents_have_more": offset + len(items) < total,
+    }
+    emit(args, value, md_browse(value, args))
+
+
+def cmd_get(args):
+    c = load_client(args)
+    meta = Metadata(c)
+    d = retrieve_doc(c, meta, args.id)
+    doc = normalize_doc(d, meta)
+    doc["text"] = d.get("content") or ""
+    doc["notes"] = d.get("notes") or []
+    doc["custom_fields"] = d.get("custom") or {}
+    doc["mime_type"] = d.get("mime")
+    md = md_doc_detail(doc)
+    md += "\n\n## Text\n\n" + (doc["text"] if doc["text"] else "_(no text extracted)_")
+    emit(args, doc, md)
+
+
+def _safe_name(name, fallback):
+    name = os.path.basename(name or "").strip() or fallback
+    return "".join(ch if ch.isalnum() or ch in "._- " else "_" for ch in name).strip() or fallback
+
+
+def _save_bytes(data, args, default_name):
+    if args.output:
+        path = os.path.abspath(os.path.expanduser(args.output))
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    else:
+        os.makedirs(DEFAULT_OUT_DIR, exist_ok=True)
+        path = os.path.join(DEFAULT_OUT_DIR, default_name)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+def cmd_file(args):
+    c = load_client(args)
+    meta = Metadata(c)
+    d = retrieve_doc(c, meta, args.id)
+    variant = args.variant or "original"
+    if variant == "archive" and not d.get("has_archive"):
+        variant = "original"
+    content, headers, _ = c.request(
+        "GET", "/api/documents/%s/file" % args.id,
+        params={"variant": variant}, raw=True, timeout=UPLOAD_TIMEOUT,
+    )
+    mime = headers.get("Content-Type", d.get("mime", "application/octet-stream")).split(";")[0].strip()
+    if variant == "archive":
+        name = _safe_name(d.get("title") or "document", "document") + ".pdf"
+    else:
+        name = _safe_name(d.get("original_name") or "document", "document")
+    path = _save_bytes(content, args, "%s-%s" % (args.id, name))
+    value = {
+        "document_id": args.id,
+        "title": d.get("title"),
+        "variant": variant,
+        "path": path,
+        "mime_type": mime,
+        "bytes": len(content),
+    }
+    emit(args, value, md_file(value))
+
+
+def cmd_page(args):
+    c = load_client(args)
+    if args.page < 1:
+        raise PapiroError("page must be >= 1")
+    try:
+        content, headers, _ = c.request(
+            "GET", "/api/documents/%s/pages/%s" % (args.id, args.page), raw=True
+        )
+        mime = headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
+    except PapiroError as e:
+        if not str(e).startswith("HTTP 404"):
+            raise
+        # Single-page images without an archive PDF: return the image itself.
+        d = c.request("GET", "/api/documents/%s" % args.id)
+        if args.page == 1 and str(d.get("mime", "")).startswith("image/"):
+            content, headers, _ = c.request(
+                "GET", "/api/documents/%s/file" % args.id,
+                params={"variant": "original"}, raw=True,
+            )
+            mime = headers.get("Content-Type", d.get("mime")).split(";")[0].strip()
+        else:
+            raise
+    ext = mimetypes.guess_extension(mime) or ".jpg"
+    path = _save_bytes(content, args, "%s-page-%s%s" % (args.id, args.page, ext))
+    value = {
+        "document_id": args.id,
+        "page": args.page,
+        "path": path,
+        "mime_type": mime,
+        "bytes": len(content),
+    }
+    emit(args, value, md_page(value))
+
+
+def cmd_metadata(args):
+    c = load_client(args)
+    meta = Metadata(c)
+    def slim(kind):
+        return [
+            {
+                "name": x["name"],
+                "documents": x.get("document_count", 0),
+                **({"inbox": True} if x.get("is_inbox") else {}),
+            }
+            for x in meta.labels(kind)
+        ]
+    value = {
+        "tags": slim("tag"),
+        "correspondents": slim("correspondent"),
+        "document_types": slim("doctype"),
+        "folders": [
+            {"path": f["path"], "documents": f.get("document_count", 0)}
+            for f in meta.folders()
+        ],
+    }
+    emit(args, value, md_metadata(value))
+
+
+def cmd_create_folder(args):
+    c = load_client(args)
+    meta = Metadata(c)
+    folder_id = meta.ensure_folder(args.path)
+    folder = next(f for f in meta.folders(refresh=True) if f["id"] == folder_id)
+    value = {"path": folder["path"], "documents": folder.get("document_count", 0)}
+    md = "# Folder ready\n\n- Path: `%s`\n- Documents: %s" % (value["path"], n_docs(value["documents"]))
+    emit(args, value, md)
+
+
+def cmd_update(args):
+    c = load_client(args)
+    meta = Metadata(c)
+    patch = {}
+    if args.title is not None:
+        patch["title"] = args.title
+    if args.date is not None:
+        patch["created"] = args.date
+    if args.correspondent is not None:
+        patch["correspondent_id"] = (
+            None if args.correspondent.strip() == ""
+            else meta.ensure_label("correspondent", args.correspondent)
+        )
+    if args.document_type is not None:
+        patch["doctype_id"] = (
+            None if args.document_type.strip() == ""
+            else meta.ensure_label("doctype", args.document_type)
+        )
+    if args.folder is not None:
+        patch["folder_id"] = (
+            None if args.folder.strip() == ""
+            else meta.ensure_folder(args.folder)
+        )
+    if args.add_tags:
+        names = [t.strip() for t in args.add_tags.split(",") if t.strip()]
+        patch["add_tags"] = [meta.ensure_label("tag", n) for n in names]
+    if args.remove_tags:
+        names = [t.strip() for t in args.remove_tags.split(",") if t.strip()]
+        ids = []
+        for n in names:
+            found = meta.find_label("tag", n)
+            if found:
+                ids.append(found["id"])
+        patch["remove_tags"] = ids
+    if args.summary is not None:
+        patch["summary"] = args.summary if args.summary.strip() != "" else None
+    if args.private:
+        patch["is_private"] = True
+    if args.public:
+        patch["is_private"] = False
+    if not patch and not args.note:
+        raise PapiroError("nothing to update: pass at least one field option")
+    d = None
+    if patch:
+        d = c.request("PATCH", "/api/documents/%s" % args.id, body=patch)
+    else:
+        d = c.request("GET", "/api/documents/%s" % args.id)
+    note = None
+    if args.note:
+        note = c.request("POST", "/api/documents/%s/notes" % args.id, body={"text": args.note})
+    doc = normalize_doc(d, meta)
+    if note:
+        doc["added_note"] = note
+    emit(args, doc, md_doc_detail(doc))
+
+
+def _build_multipart(fields, files):
+    boundary = "----papiro" + uuid.uuid4().hex
+    tmp = tempfile.TemporaryFile()
+    def line(s):
+        tmp.write(s.encode("utf-8"))
+        tmp.write(b"\r\n")
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        line("--" + boundary)
+        line('Content-Disposition: form-data; name="%s"' % key)
+        line("")
+        line(str(value))
+    for path, filename in files:
+        ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        line("--" + boundary)
+        line('Content-Disposition: form-data; name="file"; filename="%s"' % filename.replace('"', "_"))
+        line("Content-Type: " + ctype)
+        line("")
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                tmp.write(chunk)
+        tmp.write(b"\r\n")
+    line("--" + boundary + "--")
+    size = tmp.tell()
+    tmp.seek(0)
+    return tmp, size, boundary
+
+
+def cmd_upload(args):
+    c = load_client(args)
+    meta = Metadata(c)
+    fields = {}
+    if args.title is not None:
+        fields["title"] = args.title
+    if args.date is not None:
+        fields["created"] = args.date
+    if args.correspondent is not None:
+        fields["correspondent_id"] = meta.ensure_label("correspondent", args.correspondent)
+    if args.document_type is not None:
+        fields["doctype_id"] = meta.ensure_label("doctype", args.document_type)
+    if args.folder is not None:
+        fields["folder_id"] = meta.ensure_folder(args.folder)
+    if args.tags:
+        names = [t.strip() for t in args.tags.split(",") if t.strip()]
+        fields["tags"] = ",".join(str(meta.ensure_label("tag", n)) for n in names)
+    if args.private:
+        fields["private"] = "true"
+    files = []
+    for p in args.files:
+        path = os.path.abspath(os.path.expanduser(p))
+        if not os.path.isfile(path):
+            raise PapiroError("file not found: %s" % p)
+        files.append((path, os.path.basename(path)))
+    if len(files) > 1 and args.title is not None:
+        raise PapiroError("--title can only be used when uploading one file")
+    tmp, size, boundary = _build_multipart(fields, files)
+    try:
+        params = {} if args.no_wait else {"wait": "true"}
+        # urllib streams a file-like body when Content-Length is provided.
+        headers = {
+            "Content-Type": "multipart/form-data; boundary=" + boundary,
+            "Content-Length": str(size),
+        }
+        res = c.request(
+            "POST", "/api/documents", params=params, data=tmp,
+            headers=headers, timeout=UPLOAD_TIMEOUT,
+        )
+    finally:
+        tmp.close()
+    result = {
+        "jobs": [
+            {
+                "id": j.get("id"),
+                "filename": j.get("filename"),
+                "status": j.get("status"),
+                "doc_id": j.get("doc_id"),
+                "error": j.get("error"),
+            }
+            for j in (res or {}).get("jobs", [])
+        ],
+        "documents": [
+            normalize_doc(d, meta) for d in (res or {}).get("documents", [])
+        ],
+    }
+    emit(args, result, md_upload(result))
+    if any(j["status"] == "failed" for j in result["jobs"]):
+        sys.exit(1)
+
+
+def cmd_status(args):
+    c = load_client(args)
+    value = c.request("GET", "/api/status")
+    emit(args, value, md_status(value))
+
+
+def cmd_config(args):
+    url, url_source, token, token_source = resolve_settings(args, require=False)
+    value = {
+        "config_path": config_path(),
+        "config_exists": os.path.isfile(config_path()),
+        "url": url,
+        "url_source": url_source,
+        "token_set": bool(token),
+        "token_source": token_source,
+    }
+    emit(args, value, md_config(value))
+
+
+def cmd_setup(args):
+    url = (args.url or os.environ.get("PAPIRO_URL") or "").strip()
+    if not url:
+        if sys.stdin.isatty():
+            url = input("Papiro URL: ").strip()
+        else:
+            raise PapiroError("no URL: pass --url, set PAPIRO_URL, or run setup interactively")
+    if not url:
+        raise PapiroError("URL cannot be empty")
+    if not url.startswith(("http://", "https://")):
+        url = "http://" + url
+    token = None
+    if args.token_stdin:
+        token = sys.stdin.read().strip()
+    if not token:
+        token = os.environ.get("PAPIRO_TOKEN", "").strip()
+    if not token:
+        if sys.stdin.isatty():
+            import getpass
+            token = getpass.getpass("PAPIRO_TOKEN: ").strip()
+        else:
+            raise PapiroError(
+                "no token: set PAPIRO_TOKEN, pipe it with --token-stdin, or run setup interactively"
+            )
+    if not token:
+        raise PapiroError("token cannot be empty")
+    # Verify before saving so a typo does not leave a broken config behind.
+    c = Client(url, token)
+    c.request("GET", "/api/documents", params={"limit": 1})
+    path = config_path()
+    cfg = read_config(strict=False)
+    cfg.update({"url": url, "token": token})
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp-%d" % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    value = {"saved": path, "url": url, "token_saved": True}
+    emit(args, value, md_setup(value))
+
+
+# ── argument parsing ─────────────────────────────────────────────────────────
+
+def build_parser():
+    p = argparse.ArgumentParser(description="Papiro document archive CLI (Markdown output; use --json for raw JSON)")
+    p.add_argument("--json", action="store_true", help="print raw JSON instead of Markdown")
+    p.add_argument("--url", dest="url_override",
+                   help="override the configured Papiro base URL for one call")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("search", help="full-text search with filters")
+    s.add_argument("query", nargs="?", help="words to search; quote a phrase with \"...\"")
+    s.add_argument("--tags", help="comma-separated tag names; documents must have all")
+    s.add_argument("--correspondent", help="correspondent name")
+    s.add_argument("--document-type", help="document type name")
+    s.add_argument("--folder", help="folder path, e.g. Home/Receipts (includes subfolders)")
+    s.add_argument("--from", dest="from_date", help="earliest date YYYY-MM-DD")
+    s.add_argument("--to", dest="to_date", help="latest date YYYY-MM-DD")
+    s.add_argument("--inbox", action="store_true", help="only documents still in the inbox")
+    s.add_argument("--trash", action="store_true", help="search the trash instead")
+    s.add_argument("--sort", choices=["relevance", "created", "added", "modified", "title"])
+    s.add_argument("--order", choices=["asc", "desc"])
+    s.add_argument("--limit", type=int, default=20, help="max results (default 20, max 200)")
+    s.add_argument("--offset", type=int, default=0)
+    s.set_defaults(func=cmd_search)
+
+    b = sub.add_parser("browse", help="list a folder's subfolders and documents")
+    b.add_argument("folder", nargs="?", help="folder path; omit for the top level")
+    b.add_argument("--limit", type=int, default=50)
+    b.add_argument("--offset", type=int, default=0)
+    b.set_defaults(func=cmd_browse)
+
+    g = sub.add_parser("get", help="read a document's metadata and full OCR text")
+    g.add_argument("id", type=int)
+    g.set_defaults(func=cmd_get)
+
+    f = sub.add_parser("file", help="download a document's file to disk")
+    f.add_argument("id", type=int)
+    f.add_argument("--variant", choices=["original", "archive"], default="original")
+    f.add_argument("-o", "--output", help="destination path")
+    f.set_defaults(func=cmd_file)
+
+    pg = sub.add_parser("page", help="render one page as a JPEG image on disk")
+    pg.add_argument("id", type=int)
+    pg.add_argument("page", type=int, nargs="?", default=1)
+    pg.add_argument("-o", "--output", help="destination path")
+    pg.set_defaults(func=cmd_page)
+
+    m = sub.add_parser("metadata", help="list tags, correspondents, types and folders")
+    m.set_defaults(func=cmd_metadata)
+
+    cf = sub.add_parser("create-folder", help="create a folder path (and missing parents)")
+    cf.add_argument("path")
+    cf.set_defaults(func=cmd_create_folder)
+
+    u = sub.add_parser("update", help="edit a document's metadata or add a note")
+    u.add_argument("id", type=int)
+    u.add_argument("--title")
+    u.add_argument("--date", help="document date YYYY-MM-DD")
+    u.add_argument("--correspondent", help="correspondent name; empty clears it")
+    u.add_argument("--document-type", help="document type name; empty clears it")
+    u.add_argument("--folder", help="folder path; empty removes it from its folder")
+    u.add_argument("--add-tags", help="comma-separated tag names to add (created if missing)")
+    u.add_argument("--remove-tags", help="comma-separated tag names to remove")
+    u.add_argument("--summary", help="short summary; empty clears it")
+    u.add_argument("--note", help="append a note")
+    u.add_argument("--private", action="store_true", help="make private")
+    u.add_argument("--public", action="store_true", help="make public")
+    u.set_defaults(func=cmd_update)
+
+    up = sub.add_parser("upload", help="upload files (multipart, no base64)")
+    up.add_argument("files", nargs="+", help="local file path(s)")
+    up.add_argument("--title", help="title (single file only)")
+    up.add_argument("--date", help="document date YYYY-MM-DD")
+    up.add_argument("--correspondent", help="correspondent name (created if missing)")
+    up.add_argument("--document-type", help="document type name (created if missing)")
+    up.add_argument("--folder", help="folder path (created if missing)")
+    up.add_argument("--tags", help="comma-separated tag names (created if missing)")
+    up.add_argument("--private", action="store_true")
+    up.add_argument("--no-wait", action="store_true", help="return as soon as queued")
+    up.set_defaults(func=cmd_upload)
+
+    st = sub.add_parser("status", help="server status / connectivity check")
+    st.set_defaults(func=cmd_status)
+
+    cfg = sub.add_parser("config", help="show resolved URL and whether a token is configured")
+    cfg.set_defaults(func=cmd_config)
+
+    sp = sub.add_parser(
+        "setup",
+        help="verify and save URL + token to ~/.config/papiro-cli/config.json",
+        description="Verify and save the Papiro URL and API token. The URL comes from --url, "
+                    "PAPIRO_URL, or an interactive prompt. The token comes from --token-stdin, "
+                    "PAPIRO_TOKEN, or an interactive prompt (no echo).",
+    )
+    sp.add_argument("--url", help="Papiro base URL (default: PAPIRO_URL env or prompt)")
+    sp.add_argument("--token-stdin", action="store_true",
+                    help="read the token from stdin instead of env or prompt")
+    sp.set_defaults(func=cmd_setup)
+    return p
+
+
+def main():
+    parser = build_parser()
+    raw = sys.argv[1:]
+    as_json = "--json" in raw
+    args = parser.parse_args([a for a in raw if a != "--json"])
+    args.json = as_json
+    try:
+        args.func(args)
+    except NeedsSetup:
+        print(
+            "Papiro CLI is not configured yet (no URL/token in the environment or config file). "
+            "Use the setup command below to configure it, then retry the original command:\n",
+            file=sys.stderr,
+        )
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                parser.parse_args(["setup", "--help"])
+        except SystemExit:
+            pass
+        sys.exit(1)
+    except PapiroError as e:
+        print("error: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
