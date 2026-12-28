@@ -1,32 +1,32 @@
 ---
 name: papiro
-description: Search, read, look at, upload and file documents in the user's Papiro document archive (scanned mail, invoices, receipts, contracts, medical reports, certificates, manuals, photos of paperwork). Use this skill whenever the user mentions Papiro, asks to find or look up a document, receipt, invoice, contract, report or scan, wants to know what a paper says, wants to attach an image of a document, or asks to upload, tag, rename, summarize or file papers in their archive — even if they do not say the word Papiro explicitly.
+description: 在用户的 Papiro 文档归档中搜索、阅读、查看、上传和整理文档（扫描邮件、发票、收据、合同、医疗报告、证明、说明书、纸质材料照片）。只要用户提到 Papiro，想查找或查看某个文档、收据、发票、合同、报告或扫描件，想知道某份材料写了什么，想附上文档图片，或者要把资料上传、打标签、重命名、总结、归档到文档库时都应使用本 skill，即使没有明确指出 Papiro。
 ---
 
 # Papiro
 
-Papiro is the user's document archive: OCR'd text, metadata (correspondent, document type, tags, folders, dates, summaries, notes), page images and original files, all behind a REST API. The bundled CLI talks to that API directly, so it works without MCP.
+Papiro 是用户的文档归档：OCR 文本、元数据（往来方、文档类型、标签、文件夹、日期、摘要、备注）、页面图片和原始文件，全部通过 REST API 提供。捆绑的 CLI 直接调用该 API，因此不依赖 MCP。
 
-Run commands with:
+命令都用完整路径执行：
 
 ```
 <skill-dir>/scripts/papiro-cli <command> [options]
 ```
 
-`papiro-cli` below refers to that executable (call it by its full path). The CLI handles connection settings itself: just run it. If a command reports on stderr that it is not configured, that message shows how to use the `setup` command. Do not read or print the config or token files.
+下面的 `papiro-cli` 即指这个可执行脚本。CLI 自己处理连接配置：直接跑就行。如果某条命令在 stderr 提示尚未配置，这条消息会说明怎么用 `setup` 命令。**不要读取或打印配置文件和 token 文件。**
 
-The script uses only the Python 3 standard library. It prints compact Markdown to stdout by default (add `--json` anywhere for raw JSON when you need exact fields), and human-readable errors to stderr (non-zero exit). Summarize outputs; do not dump huge results into the conversation when a short answer is enough. Some connections are read-only or limited to certain folders; the server rejects writes with 403, so do not try to work around it.
+脚本只使用 Python 3 标准库。默认向 stdout 输出紧凑的 Markdown（在任意位置加 `--json` 可得到原始 JSON），错误信息以人类可读形式写到 stderr（非零退出）。对输出做总结；如果简短回答就够了，不要把大量结果直接倒进对话。有些连接是只读的，或只能访问特定文件夹；服务器会用 403 拒绝写操作，不要试图绕过。
 
-## How to work with the archive
+## 如何与归档配合
 
-1. **Learn the vocabulary first.** Call `metadata` (tags, correspondents, document types, folders with counts), or `browse` when exploring the folder tree. Searching by a name that does not exist fails with the list of valid names, so checking first avoids wasted calls.
-2. **Search before answering.** `search` matches title, OCR content, and the names of tags, correspondents, document types and folders, with filters for tags, correspondent, document type, folder (including subfolders), date range and inbox. Omit the query to list documents by date. Search results include a Match line with highlighted snippets when the match is in the text.
-3. **Read the actual document.** `get <id>` returns metadata, summary, notes and the full OCR text. Base answers on the text and metadata, not on the title alone.
-4. **Look at the page when text is not enough.** OCR misses layout, handwriting, stamps, signatures, tables, checkboxes and photos. Use `page <id> <page>` to render a page as JPEG on disk, then inspect that image path with your image-reading tool. For the whole file, use `file <id>` (`--variant archive` gives the PDF with the OCR text layer, `--variant original` the uploaded file).
-5. **Write only when asked.** `upload` adds local files via multipart (never base64 through JSON). `update` edits metadata or appends a note. `create-folder` creates nested folder paths. There is no delete command: if the user wants a document trashed or permanently deleted, tell them to do it in Papiro's web interface.
-6. **Report back clearly.** Mention document IDs and titles used, and distinguish what the document says from your inference. Never invent numbers, dates, names or totals.
+1. **先了解现有词表。** 调用 `metadata` 查看标签、往来方、文档类型、文件夹及其数量；探索目录树时用 `browse`。按不存在的名称搜索会失败并列出有效名称，所以先查一下可以少走弯路。
+2. **先搜索再回答。** `search` 会匹配标题、OCR 内容以及标签、往来方、文档类型和文件夹名称，支持按标签、往来方、文档类型、文件夹（含子文件夹）、日期范围和收件箱过滤。省略查询词时按日期列出文档。搜索结果为文本命中时，会带一行 Match 摘要片段。
+3. **读实际文档。** `get <id>` 返回元数据、摘要、备注和完整 OCR 文本。回答要基于文本和元数据，不能只看标题。
+4. **文本不够时查看页面。** OCR 会漏掉版面、手写、印章、签名、表格、复选框和照片。用 `page <id> <page>` 把某一页渲染成磁盘上的 JPEG，再用你的图片查看工具读取该图片路径。要获取整个文件，用 `file <id>`（`--variant archive` 返回带 OCR 文本层的 PDF，`--variant original` 返回上传的原始文件）。
+5. **只在被要求时写入。** `upload` 通过 multipart 添加本地文件（不要用 JSON + base64）。`update` 修改元数据或追加备注。`create-folder` 创建嵌套文件夹路径。没有删除命令：如果用户想移入回收站或永久删除文档，让他们在 Papiro 的 Web 界面操作。
+6. **清晰汇报。** 提到用到的文档 ID 和标题，并区分文档本身写的内容和你的推断。不要编造数字、日期、名称或合计。
 
-## Commands
+## 命令
 
 ```
 papiro-cli status
@@ -49,20 +49,20 @@ papiro-cli update ID [--title TEXT] [--date YYYY-MM-DD]
                    [--summary TEXT] [--note TEXT] [--private|--public]
 ```
 
-### Search and browse
+### 搜索与浏览
 
-- `search` accepts human names for tags, correspondent, document type and folder; the CLI translates them to the IDs the API expects.
-- `browse` on the top level lists the visible root folders and unfiled documents. Passing a folder lists its direct subfolders and documents directly inside it; a footer note says when more documents are available.
-- `--inbox` restricts to documents still carrying an inbox tag (not yet filed); `--trash` searches the trash instead.
-- Dates are `YYYY-MM-DD`. Use `"quoted phrases"` in the query for exact phrases.
+- `search` 接受人类可读的名称作为标签、往来方、文档类型和文件夹；CLI 会把它们转换成 API 需要的 ID。
+- `browse` 在顶层列出可见的根文件夹和未归档文档。传入文件夹时列出它的直接子文件夹和文件夹内直接包含的文档；有更多文档时底部会有提示。
+- `--inbox` 只显示仍带收件箱标签（尚未归档）的文档；`--trash` 在回收站里搜索。
+- 日期格式为 `YYYY-MM-DD`。查询词中的 `"带引号的短语"` 表示精确短语匹配。
 
-### Reading and downloading
+### 阅读与下载
 
-- `get` output includes metadata, summary, notes, custom fields and the full OCR text.
-- `file` and `page` write bytes to disk and print the absolute path, MIME type and size. Default output directory is `/tmp/papiro/`; use `-o` to choose a path. `page` falls back to the original file for single-page images without an archive PDF.
-- For scanned PDFs and photos, prefer `page` (1400 px JPEG) for visual inspection; for long documents read `get` text first and only render specific pages.
+- `get` 输出包含元数据、摘要、备注、自定义字段和完整 OCR 文本。
+- `file` 和 `page` 会把字节写到磁盘，并打印绝对路径、MIME 类型和大小。默认输出目录是 `/tmp/papiro/`；用 `-o` 指定路径。对于只有一页图片、没有归档 PDF 的文档，`page` 会回退到原始文件。
+- 对扫描版 PDF 和照片，优先用 `page`（1400 px JPEG）做视觉查看；长文档先读 `get` 的文本，只渲染需要的页面。
 
-### Uploading
+### 上传
 
 ```
 <skill-dir>/scripts/papiro-cli upload ~/Inbox/receipt.pdf \
@@ -70,24 +70,24 @@ papiro-cli update ID [--title TEXT] [--date YYYY-MM-DD]
   --correspondent "Power Company" --document-type "Invoice"
 ```
 
-- Uploads use `multipart/form-data` and stream from disk, so any file size Papiro accepts works without base64 or token cost.
-- By default the command waits for OCR/processing and returns jobs plus the resulting normalized documents. A job status of `duplicate` means the same file (SHA-256) already exists and points at the existing document; report that instead of uploading again.
-- Tags, correspondent, document type and folder are created if missing. A folder-limited token can only upload into its allowed folders; the server picks the first allowed folder if none is given or rejects an out-of-scope folder.
-- Only local files can be uploaded; do not fetch remote URLs and re-upload them unless the user asks.
-- With multiple files `--title` is not allowed (titles default to file names).
+- 上传使用 `multipart/form-data` 并从磁盘流式传输，因此 Papiro 接受任意大小的文件，不需要 base64 或消耗 token。
+- 默认情况下命令会等待 OCR/处理完成，返回任务结果和规范化后的文档。任务状态为 `duplicate` 表示相同文件（SHA-256）已存在，并会指向已有文档；汇报这一点，不要重复上传。
+- 标签、往来方、文档类型和文件夹不存在时会自动创建。受文件夹限制的 token 只能上传到允许的文件夹；未指定文件夹时服务器会选择第一个允许的文件夹，指定范围外的文件夹则会被拒绝。
+- 只能上传本地文件；除非用户明确要求，不要把远程 URL 抓下来再上传。
+- 多文件上传时不能指定 `--title`（标题默认使用文件名）。
 
-### Editing and filing
+### 编辑与归档
 
-- `update` changes only the fields you pass. Passing an empty string clears correspondent, document type, folder or summary (`--folder ""`, `--correspondent ""`, `--summary ""`).
-- `--add-tags` creates missing tags; `--remove-tags` ignores unknown names. To mark a document as filed, remove its inbox tag (find it via `metadata`: tags marked `(inbox)`).
-- `--note TEXT` appends a note (does not replace existing notes).
-- `--private`/`--public` only work for the document's owner or an administrator.
-- `create-folder` creates every missing path segment and is idempotent.
-- Make focused edits. When filing or retitling, use vocabulary already in the archive when it fits, and summarize every change you applied.
+- `update` 只修改传入的字段。传入空字符串可清除往来方、文档类型、文件夹或摘要（`--folder ""`、`--correspondent ""`、`--summary ""`）。
+- `--add-tags` 会自动创建不存在的标签；`--remove-tags` 会忽略不存在的名称。要标记文档为已归档，移除它的收件箱标签（通过 `metadata` 查看带 `(inbox)` 标记的标签）。
+- `--note TEXT` 追加一条备注（不会替换已有备注）。
+- `--private`/`--public` 只对文档所有者或管理员有效。
+- `create-folder` 会创建所有缺失的路径层级，并且是幂等的。
+- 做聚焦的修改。归档或重命名时，如果归档里已有合适的词表就沿用它们，并总结你应用的每一项变更。
 
-## Common tasks
+## 常见任务
 
-**Answer a question about paperwork**
+**回答关于某份材料的问题**
 
 ```
 papiro-cli metadata
@@ -95,27 +95,27 @@ papiro-cli search "electricity bill" --correspondent "Power Company" --limit 5
 papiro-cli get 42
 ```
 
-**Inspect a scan or table**
+**查看扫描件或表格**
 
 ```
-papiro-cli get 42                       # full OCR text
-papiro-cli page 42 2                   # returns a path to a JPEG
+papiro-cli get 42                       # 完整 OCR 文本
+papiro-cli page 42 2                   # 返回一张 JPEG 的路径
 ```
 
-**File an inbox document**
+**归档一份收件箱文档**
 
 ```
-papiro-cli metadata                                    # find inbox tag, folder paths, types
-papiro-cli get 42                                      # read text/summary to choose metadata
+papiro-cli metadata                                    # 查找收件箱标签、文件夹路径、文档类型
+papiro-cli get 42                                      # 阅读文本/摘要以选择元数据
 papiro-cli update 42 --folder "Home/Utilities" --document-type "Invoice" \
   --add-tags "2026,Paid" --remove-tags "Inbox" --summary "…" --note "Filed from inbox"
 ```
 
-**Upload and categorize a new document**
+**上传并分类一份新文档**
 
 ```
 papiro-cli upload ~/Downloads/invoice.pdf --folder "Home/Receipts" \
   --correspondent "Power Company" --document-type "Invoice" --tags "2026,Utilities"
 ```
 
-If a command fails, read the stderr message: unknown names list valid options; permission or configuration errors say what the user needs to do. Fix the arguments or relay the message to the user; do not loop retrying the same call.
+如果命令失败，先读 stderr 信息：未知名称会列出有效选项；权限或配置错误会说明用户需要做什么。修正参数或把信息转达给用户，不要反复用同样的参数重试。
