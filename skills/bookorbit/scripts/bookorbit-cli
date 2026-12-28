@@ -1,0 +1,1703 @@
+#!/usr/bin/env python3
+"""BookOrbit CLI (standard library only).
+
+Settings resolve from the environment first (BOOKORBIT_URL, BOOKORBIT_API_KEY,
+BOOKORBIT_API_KEY_FILE), then from ~/.config/bookorbit-cli/config.json (or
+$BOOKORBIT_CONFIG). Commands print Markdown to stdout (raw JSON with --json);
+errors go to stderr.
+"""
+
+import argparse
+import contextlib
+import datetime
+import getpass
+import io
+import json
+import mimetypes
+import os
+import shutil
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+API_PREFIX = "/api/v1"
+TIMEOUT = 60
+UPLOAD_TIMEOUT = 3600
+DOWNLOAD_TIMEOUT = 3600
+DEFAULT_OUT_DIR = os.path.join(tempfile.gettempdir(), "bookorbit")
+
+READ_STATUSES = ["unread", "want_to_read", "reading", "on_hold", "rereading", "read", "skimmed", "abandoned"]
+BOOK_SORTS = [
+    "relevance", "author", "title", "series", "seriesIndex", "addedAt", "updatedAt",
+    "publishedDate", "publishedYear", "originalPublishedYear", "pageCount", "rating",
+    "cawpileScore", "publisher", "fileSize", "readProgress", "readStatus", "format",
+    "lastReadAt", "startedAt", "finishedAt", "random", "language", "metadataScore",
+]
+
+
+class BookOrbitError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class NeedsSetup(Exception):
+    pass
+
+
+def iso_to_epoch(value):
+    if not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def config_path():
+    override = os.environ.get("BOOKORBIT_CONFIG")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg, "bookorbit-cli", "config.json")
+
+
+def read_config(strict=False):
+    path = config_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        if strict:
+            raise BookOrbitError("cannot read config %s: %s" % (path, e))
+        return {}
+    if not isinstance(cfg, dict):
+        if strict:
+            raise BookOrbitError("config %s must contain a JSON object" % path)
+        return {}
+    return cfg
+
+
+def write_config(cfg):
+    path = config_path()
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp-%d" % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return path
+
+
+def _read_secret_file(path, env_name):
+    try:
+        with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError as e:
+        raise BookOrbitError("cannot read %s: %s" % (env_name, e))
+
+
+def resolve_settings(args, require=True):
+    cfg = read_config(strict=require)
+    url = url_source = None
+    override = getattr(args, "url_override", None)
+    if override:
+        url, url_source = override.strip(), "--url"
+    elif os.environ.get("BOOKORBIT_URL"):
+        url, url_source = os.environ["BOOKORBIT_URL"].strip(), "env BOOKORBIT_URL"
+    elif cfg.get("url"):
+        url, url_source = str(cfg["url"]).strip(), "config"
+
+    api_key = api_key_source = None
+    if os.environ.get("BOOKORBIT_API_KEY"):
+        api_key, api_key_source = os.environ["BOOKORBIT_API_KEY"].strip(), "env BOOKORBIT_API_KEY"
+    elif os.environ.get("BOOKORBIT_API_KEY_FILE"):
+        api_key = _read_secret_file(os.environ["BOOKORBIT_API_KEY_FILE"], "BOOKORBIT_API_KEY_FILE")
+        api_key_source = "env BOOKORBIT_API_KEY_FILE"
+    elif cfg.get("api_key"):
+        api_key, api_key_source = str(cfg["api_key"]).strip(), "config"
+
+    session = None
+    session_source = None
+    if not api_key and isinstance(cfg.get("session"), dict):
+        sess = cfg["session"]
+        if sess.get("refresh_token"):
+            session = {
+                "refresh_token": sess["refresh_token"],
+                "access_token": sess.get("access_token"),
+                "access_token_expires_at": sess.get("access_token_expires_at"),
+            }
+            session_source = "config"
+
+    if require and (not url or (not api_key and not session)):
+        raise NeedsSetup()
+    return {
+        "url": url,
+        "url_source": url_source,
+        "api_key": api_key,
+        "api_key_source": api_key_source,
+        "session": session,
+        "session_source": session_source,
+        "config": cfg,
+    }
+
+
+def normalize_base_url(url):
+    url = (url or "").strip().rstrip("/")
+    if url and not url.startswith(("http://", "https://")):
+        url = "http://" + url
+    return url
+
+
+class Client:
+    def __init__(self, base_url, api_key=None, session=None, save_session=None):
+        self.base = normalize_base_url(base_url)
+        self.api_key = api_key
+        self.session = session
+        self._save_session = save_session
+
+    def url(self, path, params=None):
+        if path.startswith("/api/"):
+            full = self.base + path
+        else:
+            full = self.base + API_PREFIX + (path if path.startswith("/") else "/" + path)
+        if params:
+            clean = {}
+            for k, v in params.items():
+                if v is None:
+                    continue
+                if isinstance(v, bool):
+                    v = "true" if v else "false"
+                clean[k] = v
+            if clean:
+                full += ("&" if "?" in full else "?") + urllib.parse.urlencode(clean)
+        return full
+
+    def _auth_headers(self, auth):
+        if not auth:
+            return {}
+        if self.api_key:
+            return {"X-Api-Key": self.api_key}
+        if self.session and self.session.get("access_token"):
+            return {"Authorization": "Bearer " + self.session["access_token"]}
+        return {}
+
+    @staticmethod
+    def _parse_error(content, status):
+        msg = None
+        code = None
+        try:
+            parsed = json.loads(content.decode("utf-8", "replace"))
+            if isinstance(parsed, dict):
+                raw = parsed.get("message") or parsed.get("error")
+                if isinstance(raw, list):
+                    msg = "; ".join(str(x) for x in raw)
+                elif raw is not None:
+                    msg = str(raw)
+                code = parsed.get("errorCode")
+        except Exception:
+            pass
+        if not msg:
+            msg = content.decode("utf-8", "replace").strip()[:500] or "request failed"
+        if code:
+            msg += " [%s]" % code
+        if status == 401 and not code:
+            msg += " (invalid, expired or revoked credential)"
+        elif status == 403:
+            msg += " (missing permission or library access)"
+        return BookOrbitError("HTTP %s: %s" % (status, msg), status)
+
+    def _prepare(self, method, path, params=None, body=None, data=None, headers=None, auth=True):
+        h = {"Accept": "application/json, */*"}
+        h.update(self._auth_headers(auth))
+        if headers:
+            h.update(headers)
+        payload = data
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            h["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url(path, params), data=payload, method=method, headers=h)
+        return req
+
+    def _send(self, method, path, params=None, body=None, data=None, headers=None, timeout=TIMEOUT, auth=True):
+        req = self._prepare(method, path, params, body, data, headers, auth)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                content = res.read()
+                return res.status, content, res.headers
+        except urllib.error.HTTPError as e:
+            raise self._parse_error(e.read(), e.code)
+        except urllib.error.URLError as e:
+            raise BookOrbitError("cannot reach %s: %s" % (self.base, e.reason))
+
+    def _refresh_session(self):
+        if not self.session or not self.session.get("refresh_token"):
+            raise BookOrbitError("not signed in; run login or setup", 401)
+        try:
+            status, content, _ = self._send(
+                "POST", "/auth/refresh",
+                body={"refreshToken": self.session["refresh_token"]},
+                auth=False,
+            )
+        except BookOrbitError as e:
+            raise BookOrbitError("session expired or revoked; run login or setup (%s)" % e, e.status)
+        data = json.loads(content.decode("utf-8")) if content else {}
+        if not data.get("accessToken"):
+            raise BookOrbitError("session refresh returned no access token; run login or setup", 401)
+        self.session["access_token"] = data["accessToken"]
+        self.session["access_token_expires_at"] = data.get("accessTokenExpiresAt")
+        if data.get("refreshToken"):
+            self.session["refresh_token"] = data["refreshToken"]
+        if self._save_session:
+            self._save_session(dict(self.session))
+        return data
+
+    def _ensure_session(self):
+        if not self.session:
+            return
+        if not self.session.get("access_token"):
+            self._refresh_session()
+            return
+        expires = iso_to_epoch(self.session.get("access_token_expires_at"))
+        if expires and time.time() >= expires - 30:
+            self._refresh_session()
+
+    def _retry_session(self, method, path, params, body, data, headers, timeout, auth):
+        try:
+            return self._send(method, path, params, body, data, headers, timeout, auth)
+        except BookOrbitError as e:
+            if self.session and e.status == 401 and auth and not path.endswith("/auth/refresh"):
+                self._refresh_session()
+                return self._send(method, path, params, body, data, headers, timeout, auth)
+            raise
+
+    def request(self, method, path, params=None, body=None, data=None, headers=None,
+                timeout=TIMEOUT, raw=False, auth=True):
+        if auth:
+            self._ensure_session()
+        status, content, resp_headers = self._retry_session(
+            method, path, params, body, data, headers, timeout, auth
+        )
+        if raw:
+            return content, resp_headers, status
+        if status == 204 or not content:
+            return None
+        try:
+            return json.loads(content.decode("utf-8"))
+        except Exception:
+            return {"raw": content.decode("utf-8", "replace")}
+
+    def download_to(self, path, params, dest, timeout=DOWNLOAD_TIMEOUT):
+        self._ensure_session()
+
+        def open_stream():
+            req = self._prepare("GET", path, params, auth=True)
+            try:
+                return urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                raise self._parse_error(e.read(), e.code)
+            except urllib.error.URLError as e:
+                raise BookOrbitError("cannot reach %s: %s" % (self.base, e.reason))
+
+        try:
+            res = open_stream()
+        except BookOrbitError as e:
+            if self.session and e.status == 401:
+                self._refresh_session()
+                res = open_stream()
+            else:
+                raise
+        dest = os.path.abspath(os.path.expanduser(dest))
+        directory = os.path.dirname(dest) or "."
+        os.makedirs(directory, exist_ok=True)
+        tmp = dest + ".part-%d" % os.getpid()
+        try:
+            with res:
+                with open(tmp, "wb") as f:
+                    shutil.copyfileobj(res, f, 1 << 20)
+                headers = res.headers
+                status = res.status
+            nbytes = os.path.getsize(tmp)
+            os.replace(tmp, dest)
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        return headers, nbytes, status
+
+
+def session_saver_for(settings):
+    if settings.get("session_source") != "config":
+        return None
+
+    def save(session):
+        cfg = read_config(strict=False)
+        cfg["session"] = session
+        if not cfg.get("url") and settings.get("url"):
+            cfg["url"] = settings["url"]
+        write_config(cfg)
+
+    return save
+
+
+def load_client(args, require=True):
+    settings = resolve_settings(args, require=require)
+    url = normalize_base_url(settings["url"])
+    if settings["api_key"]:
+        return Client(url, api_key=settings["api_key"])
+    return Client(url, session=dict(settings["session"]), save_session=session_saver_for(settings))
+
+
+# ── Markdown rendering ───────────────────────────────────────────────────────
+
+def emit(args, value, markdown):
+    if getattr(args, "json", False):
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+    else:
+        print(markdown.rstrip("\n"))
+
+
+def one_line(value):
+    return " ".join(str(value or "").split())
+
+
+def fmt_size(n):
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return str(n)
+    if n >= 1 << 30:
+        return "%.2f GB" % (n / (1 << 30))
+    if n >= 1 << 20:
+        return "%.1f MB" % (n / (1 << 20))
+    if n >= 1 << 10:
+        return "%.1f KB" % (n / (1 << 10))
+    return "%d B" % n
+
+
+def fmt_pct(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if value == int(value):
+        return "%d%%" % int(value)
+    return "%.1f%%" % value
+
+
+def fmt_rating(book):
+    rating = book.get("ratingExact")
+    if rating is None:
+        rating = book.get("rating")
+    if rating is None:
+        return None
+    try:
+        rating = float(rating)
+    except (TypeError, ValueError):
+        return str(rating)
+    return ("%g" % rating) + "★"
+
+
+def fmt_index(index):
+    if index is None or index == "":
+        return ""
+    return " #%s" % index
+
+
+def md_book_card(book, lib_names=None):
+    title = one_line(book.get("title")) or "(untitled)"
+    lines = ["### #%s · %s" % (book.get("id"), title)]
+    bits = []
+    authors = [a for a in (book.get("authors") or []) if a]
+    if authors:
+        bits.append(", ".join(authors))
+    if book.get("seriesName"):
+        bits.append("Series: %s%s" % (book["seriesName"], fmt_index(book.get("seriesIndex"))))
+    if lib_names and book.get("libraryId") in lib_names:
+        bits.append("Library: %s" % lib_names[book["libraryId"]])
+    status = (book.get("readStatus") or {}).get("status")
+    bits.append("Status: %s" % (status or "unread"))
+    rating = fmt_rating(book)
+    if rating:
+        bits.append("Rating: %s" % rating)
+    progress = fmt_pct(book.get("readingProgress"))
+    if progress:
+        bits.append("Progress: %s" % progress)
+    if book.get("publishedYear"):
+        bits.append("Published: %s" % book["publishedYear"])
+    if bits:
+        lines.append("- " + " · ".join(bits))
+    extra = []
+    formats = [f.get("format") for f in (book.get("files") or []) if f.get("format")]
+    if formats:
+        extra.append("Formats: " + ", ".join(formats))
+    if book.get("tags"):
+        extra.append("Tags: " + ", ".join(book["tags"]))
+    if book.get("genres"):
+        extra.append("Genres: " + ", ".join(book["genres"]))
+    if extra:
+        lines.append("- " + " · ".join(extra))
+    return "\n".join(lines)
+
+
+def md_books_page(page, page_no, size, lib_names=None, heading="Books"):
+    items = page.get("items") or []
+    total = page.get("total", len(items))
+    if items:
+        start = page_no * size + 1
+        end = page_no * size + len(items)
+        head = "# %s - %d total, showing %d-%d" % (heading, total, start, end)
+    else:
+        head = "# %s - 0 total" % heading
+    if not items:
+        return head + "\n\n_No matching books._"
+    parts = [head, ""]
+    parts.append("\n\n".join(md_book_card(b, lib_names) for b in items))
+    end = page_no * size + len(items)
+    if end < total:
+        parts += ["", "_More results: rerun with --page %d --size %d._" % (page_no + 1, size)]
+    return "\n".join(parts)
+
+
+def md_book_detail(d):
+    title = one_line(d.get("title")) or "(untitled)"
+    lines = ["# #%s · %s" % (d.get("id"), title), ""]
+    if d.get("subtitle"):
+        lines.append("- Subtitle: %s" % one_line(d["subtitle"]))
+    authors = [a.get("name") for a in (d.get("authors") or []) if a.get("name")]
+    if authors:
+        lines.append("- Authors: " + ", ".join(authors))
+    series_bits = []
+    if d.get("seriesName"):
+        series_bits.append("%s%s" % (d["seriesName"], fmt_index(d.get("seriesIndex"))))
+    for membership in d.get("seriesMemberships") or []:
+        name = membership.get("seriesName")
+        if name and all(not b.startswith(name + " ") and b != name for b in series_bits):
+            series_bits.append("%s%s" % (name, fmt_index(membership.get("seriesIndex"))))
+    if series_bits:
+        lines.append("- Series: " + "; ".join(series_bits))
+    lib = d.get("libraryName") or ""
+    if d.get("libraryId") is not None:
+        lib += " (#%s)" % d.get("libraryId")
+    if lib.strip():
+        lines.append("- Library: %s" % lib.strip())
+    status = d.get("readStatus")
+    if status:
+        status_line = status.get("status") or "unread"
+        if status.get("source"):
+            status_line += " (%s)" % status["source"]
+        if status.get("startedAt"):
+            status_line += " · started %s" % str(status["startedAt"])[:10]
+        if status.get("finishedAt"):
+            status_line += " · finished %s" % str(status["finishedAt"])[:10]
+        lines.append("- Read status: %s" % status_line)
+    else:
+        lines.append("- Read status: unread")
+    rating = fmt_rating(d)
+    if rating:
+        lines.append("- Rating: %s" % rating)
+    for label, key in (("Tags", "tags"), ("Genres", "genres"), ("Collections", "collections")):
+        values = d.get(key)
+        if values:
+            if key == "collections":
+                values = ["%s (#%s)" % (c.get("name"), c.get("id")) for c in values]
+            lines.append("- %s: %s" % (label, ", ".join(values)))
+    pub = []
+    if d.get("publisher"):
+        pub.append(str(d["publisher"]))
+    if d.get("publishedDate"):
+        pub.append(str(d["publishedDate"]))
+    elif d.get("publishedYear"):
+        pub.append(str(d["publishedYear"]))
+    if d.get("language"):
+        pub.append("language: %s" % d["language"])
+    if d.get("pageCount"):
+        pub.append("%s pages" % d["pageCount"])
+    if pub:
+        lines.append("- Published: " + " · ".join(pub))
+    ids = []
+    if d.get("isbn10"):
+        ids.append("ISBN-10 %s" % d["isbn10"])
+    if d.get("isbn13"):
+        ids.append("ISBN-13 %s" % d["isbn13"])
+    if ids:
+        lines.append("- " + " · ".join(ids))
+    if d.get("addedAt"):
+        lines.append("- Added: %s" % d["addedAt"])
+    if d.get("personalNote"):
+        lines.append("- Personal note: %s" % one_line(d["personalNote"]))
+    narrators = (d.get("audioMetadata") or {}).get("narrators") or []
+    names = []
+    for n in narrators:
+        if isinstance(n, dict):
+            names.append(n.get("name") or "")
+        elif n:
+            names.append(str(n))
+    if any(names):
+        lines.append("- Narrators: " + ", ".join(x for x in names if x))
+    if d.get("description"):
+        lines += ["", "## Description", "", str(d["description"]).strip()]
+    files = d.get("files") or []
+    lines += ["", "## Files (%d)" % len(files)]
+    if not files:
+        lines.append("_No files._")
+    for f in files:
+        bits = ["#%s" % f.get("id"), str(f.get("format") or "unknown"), str(f.get("role") or "")]
+        if f.get("sizeBytes") is not None:
+            bits.append(fmt_size(f["sizeBytes"]))
+        lines.append("- " + " · ".join(x for x in bits if x) + " · `%s`" % (f.get("absolutePath") or f.get("filename") or ""))
+    return "\n".join(lines)
+
+
+def md_whoami(user):
+    lines = ["# BookOrbit account", ""]
+    name = user.get("name") or ""
+    username = user.get("username") or ""
+    lines.append("- User: %s (@%s, #%s)" % (name or username, username, user.get("id")))
+    if user.get("email"):
+        lines.append("- Email: %s" % user["email"])
+    lines.append("- Active: %s · Superuser: %s" % ("yes" if user.get("active") else "no", "yes" if user.get("isSuperuser") else "no"))
+    if user.get("authenticationMethod"):
+        lines.append("- Authentication: %s" % user["authenticationMethod"])
+    perms = user.get("permissions") or []
+    if perms == ["*"]:
+        lines.append("- Permissions: all")
+    else:
+        lines.append("- Permissions (%d): %s" % (len(perms), ", ".join(perms) or "none"))
+    return "\n".join(lines)
+
+
+def md_libraries(libs):
+    lines = ["# Libraries (%d)" % len(libs), ""]
+    if not libs:
+        return "# Libraries (0)\n\n_No libraries available._"
+    for lib in libs:
+        lines.append("### #%s · %s" % (lib.get("id"), one_line(lib.get("name"))))
+        bits = []
+        if lib.get("accessLevel"):
+            bits.append("Access: %s" % lib["accessLevel"])
+        if lib.get("bookCount") is not None:
+            bits.append("Books: %s" % lib["bookCount"])
+        if lib.get("readOnly"):
+            bits.append("Read-only")
+        if bits:
+            lines.append("- " + " · ".join(bits))
+        folders = lib.get("folders") or []
+        if folders:
+            lines.append("- Folders: " + ", ".join("`%s` (#%s)" % (f.get("path"), f.get("id")) for f in folders))
+        if lib.get("allowedFormats"):
+            lines.append("- Allowed formats: " + ", ".join(lib["allowedFormats"]))
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def md_collection(c):
+    lines = ["### #%s · %s" % (c.get("id"), one_line(c.get("name")))]
+    bits = ["Books: %s" % c.get("bookCount", 0)]
+    bits.append("Owner: %s" % ("yes" if c.get("isOwner") else "no"))
+    bits.append("Public: %s" % ("yes" if c.get("isPublic") else "no"))
+    if c.get("syncToKobo"):
+        bits.append("Sync to Kobo: yes")
+    lines.append("- " + " · ".join(bits))
+    if c.get("description"):
+        lines.append("- Description: %s" % one_line(c["description"]))
+    return "\n".join(lines)
+
+
+def md_collections(items, book_ids=None):
+    head = "# Collections (%d)" % len(items)
+    if book_ids:
+        head += " for books %s" % ", ".join(str(x) for x in book_ids)
+    if not items:
+        return head + "\n\n_No collections._"
+    return head + "\n\n" + "\n\n".join(md_collection(c) for c in items)
+
+
+def md_vocab(kind, items, total, query=None):
+    head = "# %s - %s total" % (kind, total)
+    if query:
+        head += " matching %r" % query
+    if not items:
+        return head + "\n\n_None._"
+    lines = [head, ""]
+    for item in items:
+        extra = ""
+        if item.get("authors"):
+            extra = " · " + ", ".join(item["authors"])
+        lines.append("- %s (#%s) - %s books%s" % (item.get("name"), item.get("id"), item.get("bookCount", 0), extra))
+    return "\n".join(lines)
+
+
+def md_search(res):
+    query = res.get("query") or ""
+    lines = ["# Search: %s" % query]
+    books = res.get("books") or {}
+    items = books.get("items") or []
+    lines += ["", "## Books - %s total" % books.get("total", len(items))]
+    if not items:
+        lines.append("_None._")
+    for hit in items:
+        book = hit.get("item") or {}
+        bits = []
+        authors = book.get("authors") or []
+        if authors:
+            bits.append(", ".join(authors))
+        if book.get("seriesName"):
+            bits.append("Series: %s%s" % (book["seriesName"], fmt_index(book.get("seriesIndex"))))
+        status = (book.get("readStatus") or {}).get("status")
+        bits.append(status or "unread")
+        matched = hit.get("matchedText")
+        m = " · matched %s: %s" % (hit.get("matchedField") or "name", one_line(matched)) if matched else ""
+        lines.append("- #%s · %s - %s%s" % (book.get("id"), one_line(book.get("title")) or "(untitled)", " · ".join(bits), m))
+    authors = res.get("authors") or {}
+    a_items = authors.get("items") or []
+    lines += ["", "## Authors - %s total" % authors.get("total", len(a_items))]
+    if not a_items:
+        lines.append("_None._")
+    for hit in a_items:
+        a = hit.get("item") or {}
+        lines.append("- %s (#%s) - %s books" % (a.get("name"), a.get("id"), a.get("bookCount", 0)))
+    series = res.get("series") or {}
+    s_items = series.get("items") or []
+    lines += ["", "## Series - %s total" % series.get("total", len(s_items))]
+    if not s_items:
+        lines.append("_None._")
+    for hit in s_items:
+        s = hit.get("item") or {}
+        lines.append("- %s (#%s) - %s books" % (s.get("name"), s.get("id"), s.get("bookCount", 0)))
+    return "\n".join(lines)
+
+
+def md_progress(items, heading="Reading progress"):
+    lines = ["# %s" % heading, ""]
+    if not items:
+        return "# %s\n\n_No progress yet._" % heading
+    for entry in items:
+        lines.append("## File #%s - %s" % (entry.get("fileId"), fmt_pct(entry.get("percentage")) or "0%"))
+        if entry.get("updatedAt"):
+            lines.append("- Updated: %s" % entry["updatedAt"])
+        text = entry.get("text") or {}
+        if text.get("cfi") or text.get("page") is not None:
+            bits = []
+            if text.get("cfi"):
+                bits.append("cfi=%s" % text["cfi"])
+            if text.get("page") is not None:
+                bits.append("page=%s" % text["page"])
+            lines.append("- Text position: " + ", ".join(bits))
+        narration = entry.get("narration") or {}
+        if narration.get("seconds") is not None or narration.get("percentage") is not None:
+            bits = []
+            if narration.get("seconds") is not None:
+                bits.append("seconds=%s" % narration["seconds"])
+            if narration.get("percentage") is not None:
+                bits.append("percent=%s" % narration["percentage"])
+            if narration.get("fragment"):
+                bits.append("fragment=%s" % narration["fragment"])
+            lines.append("- Narration: " + ", ".join(bits))
+        kobo = entry.get("kobo") or {}
+        if kobo.get("source") or kobo.get("value"):
+            lines.append("- Kobo: %s / %s / %s" % (kobo.get("source"), kobo.get("type"), kobo.get("value")))
+        if entry.get("koreader"):
+            lines.append("- KOReader: %s" % entry["koreader"])
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def md_status(value):
+    lines = ["# Book read status", ""]
+    lines.append("- Status: %s" % (value.get("status") or "unread"))
+    if value.get("source"):
+        lines.append("- Source: %s" % value["source"])
+    if value.get("startedAt"):
+        lines.append("- Started: %s" % str(value["startedAt"])[:10])
+    if value.get("finishedAt"):
+        lines.append("- Finished: %s" % str(value["finishedAt"])[:10])
+    if value.get("updatedAt"):
+        lines.append("- Updated: %s" % value["updatedAt"])
+    return "\n".join(lines)
+
+
+def md_rating(book_id, title, book):
+    rating = fmt_rating(book)
+    lines = ["# Book #%s · %s" % (book_id, one_line(title) or "(untitled)"), ""]
+    lines.append("- Rating: %s" % (rating or "none"))
+    return "\n".join(lines)
+
+
+def md_note(book_id, note):
+    lines = ["# Personal note for book #%s" % book_id, ""]
+    if note:
+        lines.append(str(note))
+    else:
+        lines.append("_(none)_")
+    return "\n".join(lines)
+
+
+def md_upload(result, mode):
+    lines = ["# Upload result", ""]
+    if mode == "library":
+        lines.append("- Book: #%s" % result.get("bookId"))
+        lines.append("- Filename: %s" % result.get("filename"))
+        lines.append("- Format: %s" % result.get("format"))
+        if result.get("sizeBytes") is not None:
+            lines.append("- Size: %s" % fmt_size(result["sizeBytes"]))
+        lines += ["", "_Metadata extraction runs asynchronously; use `get %s` to check the book._" % result.get("bookId")]
+    else:
+        lines.append("- Book: #%s" % result.get("bookId"))
+        lines.append("- File: #%s (%s, %s)" % (result.get("id"), result.get("format"), result.get("role")))
+        if result.get("sizeBytes") is not None:
+            lines.append("- Size: %s" % fmt_size(result["sizeBytes"]))
+        lines.append("- Filename: %s" % result.get("filename"))
+    return "\n".join(lines)
+
+
+def md_download(value):
+    lines = [
+        "# Book #%s file" % value["book_id"],
+        "",
+        "- Title: %s" % one_line(value.get("title")),
+        "- File: #%s · %s" % (value["file_id"], value.get("format") or "unknown"),
+        "- Bytes: %s (%s)" % (value["bytes"], fmt_size(value["bytes"])),
+        "- Filename: %s" % value.get("filename"),
+        "",
+        "Saved to:",
+        "",
+        "`%s`" % value["path"],
+    ]
+    if value.get("other_files"):
+        lines += ["", "_This book has %d files total; use `get %s` to list them, `--file ID` to pick another, or `export` for a zip._" % (value["other_files"], value["book_id"])]
+    return "\n".join(lines)
+
+
+def md_saved(kind, value):
+    return "\n".join([
+        "# %s" % kind,
+        "",
+        "- Bytes: %s (%s)" % (value["bytes"], fmt_size(value["bytes"])),
+        "- Type: %s" % (value.get("mime_type") or "application/octet-stream"),
+        "- Saved to: `%s`" % value["path"],
+    ])
+
+
+def md_config(value):
+    if value.get("credential"):
+        cred = value["credential"]
+        if cred["kind"] == "api_key":
+            cred_line = "API key (%s)" % cred["source"]
+        else:
+            cred_line = "username session (%s)" % cred["source"]
+    else:
+        cred_line = "not set"
+    return "\n".join([
+        "# BookOrbit config",
+        "",
+        "- Config path: `%s`" % value["config_path"],
+        "- Config file exists: %s" % ("yes" if value["config_exists"] else "no"),
+        "- URL: %s%s" % (value.get("url") or "not set", (" (from %s)" % value["url_source"]) if value.get("url_source") else ""),
+        "- Credential: %s" % cred_line,
+    ])
+
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+def split_csv(value):
+    return [x.strip() for x in (value or "").split(",") if x.strip()]
+
+
+def parse_optional_int(value, name, allow_clear=True):
+    if value is None:
+        return None
+    if value == "":
+        if allow_clear:
+            return None
+        raise BookOrbitError("%s cannot be empty" % name)
+    try:
+        return int(value)
+    except ValueError:
+        raise BookOrbitError("%s must be an integer" % name)
+
+
+def parse_book_ids(text):
+    ids = []
+    for part in split_csv(text):
+        try:
+            value = int(part)
+        except ValueError:
+            raise BookOrbitError("book ids must be comma-separated positive integers")
+        if value < 1:
+            raise BookOrbitError("book ids must be comma-separated positive integers")
+        ids.append(value)
+    if not ids:
+        raise BookOrbitError("no book ids given")
+    return ids
+
+
+def resolve_library(c, value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.isdigit():
+        return int(text)
+    libs = c.request("GET", "/libraries") or []
+    matches = [lib for lib in libs if (lib.get("name") or "").casefold() == text.casefold()]
+    if len(matches) == 1:
+        return matches[0]["id"]
+    if len(matches) > 1:
+        raise BookOrbitError("library name %r is ambiguous; use its id: %s" % (text, ", ".join("%s=#%s" % (m.get("name"), m.get("id")) for m in matches)))
+    valid = ", ".join("%s (#%s)" % (lib.get("name"), lib.get("id")) for lib in libs) or "(none)"
+    raise BookOrbitError("unknown library %r; available: %s" % (text, valid))
+
+
+def library_names(c):
+    try:
+        libs = c.request("GET", "/libraries") or []
+    except BookOrbitError:
+        return {}
+    return {lib.get("id"): lib.get("name") for lib in libs if lib.get("id") is not None}
+
+
+def rule(field, operator, value=None):
+    r = {"type": "rule", "field": field, "operator": operator}
+    if value is not None:
+        r["value"] = value
+    return r
+
+
+def cmd_whoami(args):
+    c = load_client(args)
+    user = c.request("GET", "/auth/me")
+    emit(args, user, md_whoami(user))
+
+
+def cmd_libraries(args):
+    c = load_client(args)
+    libs = c.request("GET", "/libraries") or []
+    emit(args, libs, md_libraries(libs))
+
+
+def build_books_filter(args):
+    rules = []
+    if args.status:
+        values = split_csv(args.status)
+        rules.append(rule("readStatus", "includesAny", values))
+    if args.author:
+        rules.append(rule("author", "includesAny", split_csv(args.author)))
+    if args.tag:
+        rules.append(rule("tag", "includesAny", split_csv(args.tag)))
+    if args.genre:
+        rules.append(rule("genre", "includesAny", split_csv(args.genre)))
+    if args.collection:
+        rules.append(rule("collection", "includesAny", split_csv(args.collection)))
+    if args.series:
+        rules.append(rule("series", "contains", args.series))
+    if args.format:
+        rules.append(rule("format", "includesAny", split_csv(args.format)))
+    if args.unread:
+        rules.append(rule("readProgress", "isUnread"))
+    if args.in_progress:
+        rules.append(rule("readProgress", "isInProgress"))
+    if args.finished:
+        rules.append(rule("readProgress", "isFinished"))
+    base = None
+    if args.filter_json:
+        try:
+            base = json.loads(args.filter_json)
+        except ValueError as e:
+            raise BookOrbitError("--filter-json is not valid JSON: %s" % e)
+        if not isinstance(base, dict):
+            raise BookOrbitError("--filter-json must be a filter group object")
+    if base and rules:
+        return {"type": "group", "join": "AND", "rules": [base] + rules}
+    if rules:
+        return {"type": "group", "join": "AND", "rules": rules}
+    return base
+
+
+def cmd_books(args):
+    c = load_client(args)
+    size = args.size
+    if size < 1 or size > 200:
+        raise BookOrbitError("--size must be between 1 and 200")
+    if args.page < 0:
+        raise BookOrbitError("--page must be >= 0")
+    q = (args.query or "").strip() or None
+    sort_field = args.sort or ("relevance" if q else "title")
+    order = args.order or ("desc" if sort_field == "relevance" else "asc")
+    query = {
+        "sort": [{"field": sort_field, "dir": order}],
+        "pagination": {"page": args.page, "size": size},
+    }
+    if q:
+        query["q"] = q
+    filter_obj = build_books_filter(args)
+    if filter_obj:
+        query["filter"] = filter_obj
+    if args.collapse_series:
+        query["collapseSeries"] = True
+    if args.collapse_linked:
+        query["collapseLinked"] = True
+
+    library_id = resolve_library(c, args.library) if args.library else None
+    if library_id:
+        page = c.request("POST", "/libraries/%s/books" % library_id, body=query)
+    else:
+        page = c.request("POST", "/books/query", body=query)
+    names = library_names(c)
+    emit(args, page, md_books_page(page, page.get("page", args.page), page.get("size", size), names))
+
+
+def cmd_search(args):
+    c = load_client(args)
+    if args.limit < 1 or args.limit > 10:
+        raise BookOrbitError("--limit must be between 1 and 10")
+    params = {"q": args.query, "limit": args.limit}
+    if args.library:
+        params["libraryId"] = resolve_library(c, args.library)
+    res = c.request("GET", "/search", params=params)
+    emit(args, res, md_search(res))
+
+
+def cmd_get(args):
+    c = load_client(args)
+    detail = c.request("GET", "/books/%s" % args.id)
+    emit(args, detail, md_book_detail(detail))
+
+
+def safe_name(name, fallback):
+    name = os.path.basename(str(name or "")).strip() or fallback
+    return "".join(ch if ch.isalnum() or ch in "._- " else "_" for ch in name).strip() or fallback
+
+
+def default_out_dir():
+    os.makedirs(DEFAULT_OUT_DIR, exist_ok=True)
+    return DEFAULT_OUT_DIR
+
+
+def cmd_download(args):
+    c = load_client(args)
+    detail = c.request("GET", "/books/%s" % args.id)
+    files = detail.get("files") or []
+    if not files:
+        raise BookOrbitError("book #%s has no files" % args.id)
+    chosen = None
+    if args.file:
+        chosen = next((f for f in files if f.get("id") == args.file), None)
+        if not chosen:
+            raise BookOrbitError(
+                "file #%s not found on book #%s; available: %s"
+                % (args.file, args.id, ", ".join("#%s (%s)" % (f.get("id"), f.get("format")) for f in files))
+            )
+    else:
+        chosen = next((f for f in files if f.get("role") == "primary"), None)
+        if not chosen:
+            chosen = next((f for f in files if f.get("role") == "content"), None)
+        if not chosen:
+            chosen = files[0]
+    filename = chosen.get("filename") or os.path.basename(str(chosen.get("absolutePath") or "")) or (
+        "%s.%s" % (args.id, chosen.get("format") or "bin")
+    )
+    if args.output:
+        dest = os.path.abspath(os.path.expanduser(args.output))
+    else:
+        dest = os.path.join(default_out_dir(), "%s-%s" % (args.id, safe_name(filename, "book")))
+    headers, nbytes, _ = c.download_to("/books/files/%s/download" % chosen.get("id"), None, dest)
+    mime = (headers.get("Content-Type") or mimetypes.guess_type(filename)[0] or "application/octet-stream").split(";")[0].strip()
+    value = {
+        "book_id": args.id,
+        "title": detail.get("title"),
+        "file_id": chosen.get("id"),
+        "format": chosen.get("format"),
+        "filename": filename,
+        "mime_type": mime,
+        "path": dest,
+        "bytes": nbytes,
+        "other_files": len(files) if len(files) > 1 else 0,
+    }
+    emit(args, value, md_download(value))
+
+
+def cmd_export(args):
+    c = load_client(args)
+    book_ids = [int(x) for x in args.ids]
+    if not book_ids:
+        raise BookOrbitError("give at least one book id")
+    dest = os.path.abspath(os.path.expanduser(args.output)) if args.output else os.path.join(
+        default_out_dir(), "books-%d.zip" % int(time.time())
+    )
+    headers, nbytes, _ = c.download_to(
+        "/books/export/download",
+        {"bookIds": ",".join(str(x) for x in book_ids), "scope": args.scope},
+        dest,
+    )
+    mime = (headers.get("Content-Type") or "application/zip").split(";")[0].strip()
+    value = {"book_ids": book_ids, "scope": args.scope, "path": dest, "bytes": nbytes, "mime_type": mime}
+    emit(args, value, md_saved("Books export", value))
+
+
+def cmd_cover(args):
+    c = load_client(args)
+    params = {}
+    if args.medium:
+        params["medium"] = args.medium
+    if args.size:
+        params["size"] = args.size
+    content, headers, _ = c.request("GET", "/books/%s/cover" % args.id, params=params, raw=True)
+    mime = (headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+    ext = mimetypes.guess_extension(mime) or ".jpg"
+    dest = os.path.abspath(os.path.expanduser(args.output)) if args.output else os.path.join(
+        default_out_dir(), "book-%s-cover%s" % (args.id, ext)
+    )
+    directory = os.path.dirname(dest) or "."
+    os.makedirs(directory, exist_ok=True)
+    with open(dest, "wb") as f:
+        f.write(content)
+    value = {"book_id": args.id, "path": dest, "bytes": len(content), "mime_type": mime}
+    emit(args, value, md_saved("Book #%s cover" % args.id, value))
+
+
+def cmd_update(args):
+    c = load_client(args)
+    patch = {}
+
+    def clearable_text(value):
+        return value if value != "" else None
+
+    scalar_fields = {
+        "title": args.title,
+        "subtitle": args.subtitle,
+        "description": args.description,
+        "publisher": args.publisher,
+        "publishedDate": args.published_date,
+        "seriesName": args.series_name,
+        "seriesIndex": args.series_index,
+        "isbn10": args.isbn10,
+        "isbn13": args.isbn13,
+        "editionName": args.edition_name,
+        "language": args.language,
+    }
+    for key, value in scalar_fields.items():
+        if value is not None:
+            patch[key] = clearable_text(value)
+    if args.published_year is not None:
+        patch["publishedYear"] = parse_optional_int(args.published_year, "--published-year")
+    if args.original_published_year is not None:
+        patch["originalPublishedYear"] = parse_optional_int(args.original_published_year, "--original-published-year")
+    if args.page_count is not None:
+        patch["pageCount"] = parse_optional_int(args.page_count, "--page-count")
+    for key, value in (("authors", args.authors), ("genres", args.genres), ("tags", args.tags)):
+        if value is not None:
+            patch[key] = split_csv(value)
+    if not patch:
+        raise BookOrbitError("nothing to update: pass at least one field option")
+    detail = c.request("PATCH", "/books/%s/metadata" % args.id, body=patch)
+    emit(args, detail, md_book_detail(detail))
+
+
+def cmd_status(args):
+    c = load_client(args)
+    body = {}
+    if args.status is not None:
+        body["status"] = args.status
+    if args.started is not None:
+        body["startedAt"] = args.started or None
+    if args.finished is not None:
+        body["finishedAt"] = args.finished or None
+    if not body:
+        raise BookOrbitError("pass --status, --started or --finished")
+    value = c.request("PATCH", "/books/%s/status" % args.id, body=body)
+    emit(args, value, md_status(value))
+
+
+def cmd_progress(args):
+    c = load_client(args)
+    if args.percent is None:
+        res = c.request("GET", "/reading-progress", params={"bookId": args.id}) or {}
+        items = res.get("items") or []
+        emit(args, res, md_progress(items, "Reading progress for book #%s" % args.id))
+        return
+    if args.percent < 0 or args.percent > 100:
+        raise BookOrbitError("--percent must be between 0 and 100")
+    file_id = args.file
+    if not file_id:
+        detail = c.request("GET", "/books/%s" % args.id)
+        files = detail.get("files") or []
+        if not files:
+            raise BookOrbitError("book #%s has no files" % args.id)
+        chosen = next((f for f in files if f.get("role") == "primary"), None)
+        if not chosen:
+            chosen = next((f for f in files if f.get("role") == "content"), None)
+        if not chosen:
+            chosen = files[0]
+        file_id = chosen.get("id")
+    write = {"fileId": file_id, "percentage": args.percent}
+    if args.kind:
+        write["kind"] = args.kind
+    if args.cfi is not None or args.page is not None:
+        text = {}
+        if args.cfi is not None:
+            text["cfi"] = args.cfi or None
+        if args.page is not None:
+            text["page"] = args.page
+        write["text"] = text
+    if args.seconds is not None:
+        write["narration"] = {"seconds": args.seconds}
+    res = c.request("PUT", "/reading-progress", body={"writes": [write]}) or {}
+    results = res.get("results") or []
+    first = results[0] if results else {}
+    status = first.get("status") or "saved"
+    entry = first.get("progress") or {}
+    heading = "Reading progress for book #%s - %s" % (args.id, status)
+    emit(args, res, md_progress([entry] if entry else [], heading))
+
+
+def cmd_rate(args):
+    c = load_client(args)
+    raw = (args.rating or "").strip().lower()
+    if raw in ("", "clear", "none", "null"):
+        rating = None
+    else:
+        try:
+            rating = float(raw)
+        except ValueError:
+            raise BookOrbitError("rating must be a number from 0.5 to 5 in 0.5 steps, or clear")
+        if rating < 0.5 or rating > 5 or abs(rating * 2 - round(rating * 2)) > 1e-9:
+            raise BookOrbitError("rating must be a number from 0.5 to 5 in 0.5 steps, or clear")
+        if rating == int(rating):
+            rating = int(rating)
+    detail = c.request("PATCH", "/books/%s/personal-rating" % args.id, body={"rating": rating})
+    title = detail.get("title") if isinstance(detail, dict) else None
+    emit(args, detail, md_rating(args.id, title, detail if isinstance(detail, dict) else {}))
+
+
+def cmd_note(args):
+    c = load_client(args)
+    if args.clear and args.text is not None:
+        raise BookOrbitError("pass either TEXT or --clear, not both")
+    if args.clear or args.text is not None:
+        note = None if args.clear else args.text
+        c.request("PATCH", "/books/%s/personal-note" % args.id, body={"note": note})
+        value = {"bookId": args.id, "personalNote": note}
+        emit(args, value, md_note(args.id, note))
+    else:
+        res = c.request("GET", "/books/%s/personal-note" % args.id) or {}
+        note = res.get("personalNote")
+        emit(args, res, md_note(args.id, note))
+
+
+def cmd_collections(args):
+    c = load_client(args)
+    params = {}
+    book_ids = None
+    if args.book_ids:
+        book_ids = parse_book_ids(args.book_ids)
+        params["bookIds"] = ",".join(str(x) for x in book_ids)
+    items = c.request("GET", "/collections", params=params) or []
+    emit(args, items, md_collections(items, book_ids))
+
+
+def cmd_collection(args):
+    c = load_client(args)
+    if args.page < 0:
+        raise BookOrbitError("--page must be >= 0")
+    if args.size < 1 or args.size > 100:
+        raise BookOrbitError("--size must be between 1 and 100")
+    collection = c.request("GET", "/collections/%s" % args.id)
+    params = {"page": args.page, "size": args.size}
+    if args.q:
+        params["q"] = args.q
+    page = c.request("GET", "/collections/%s/books" % args.id, params=params)
+    names = library_names(c)
+    value = {"collection": collection, "books": page}
+    md = md_collection(collection) + "\n\n" + md_books_page(page, page.get("page", args.page), page.get("size", args.size), names, "Books")
+    emit(args, value, md)
+
+
+def collection_selection(args):
+    if args.books and args.query_json:
+        raise BookOrbitError("pass either --books or --query-json, not both")
+    if args.books:
+        return {"bookIds": parse_book_ids(args.books)}
+    if args.query_json:
+        try:
+            obj = json.loads(args.query_json)
+        except ValueError as e:
+            raise BookOrbitError("--query-json is not valid JSON: %s" % e)
+        if not isinstance(obj, dict):
+            raise BookOrbitError("--query-json must be an object such as {\"q\":\"...\"} or {\"filter\":{...}}")
+        return {"query": obj}
+    raise BookOrbitError("pass --books IDS or --query-json JSON")
+
+
+def cmd_collection_create(args):
+    c = load_client(args)
+    body = {"name": args.name, "icon": args.icon}
+    if args.description is not None:
+        body["description"] = args.description
+    if args.public:
+        body["isPublic"] = True
+    if args.sync_kobo:
+        body["syncToKobo"] = True
+    created = c.request("POST", "/collections", body=body)
+    emit(args, created, md_collection(created))
+
+
+def cmd_collection_add(args):
+    c = load_client(args)
+    selection = collection_selection(args)
+    updated = c.request("POST", "/collections/%s/books" % args.id, body=selection)
+    emit(args, updated, md_collection(updated))
+
+
+def cmd_collection_remove(args):
+    c = load_client(args)
+    selection = collection_selection(args)
+    updated = c.request("DELETE", "/collections/%s/books" % args.id, body=selection)
+    emit(args, updated, md_collection(updated))
+
+
+def cmd_collection_delete(args):
+    c = load_client(args)
+    if not args.yes:
+        raise BookOrbitError("collection delete is permanent; pass --yes to confirm")
+    c.request("DELETE", "/collections/%s" % args.id)
+    value = {"collectionId": args.id, "deleted": True}
+    emit(args, value, "# Collection #%s deleted" % args.id)
+
+
+class MultipartBody:
+    def __init__(self, field, filename, path, content_type):
+        boundary = "----bookorbit" + uuid.uuid4().hex
+        safe = str(filename).replace('"', "_")
+        prefix = (
+            "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+            % (boundary, field, safe, content_type)
+        ).encode("utf-8")
+        suffix = ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+        self.content_type = "multipart/form-data; boundary=" + boundary
+        self.size = len(prefix) + os.path.getsize(path) + len(suffix)
+        self._streams = [io.BytesIO(prefix), open(path, "rb"), io.BytesIO(suffix)]
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = 1 << 20
+        out = b""
+        while len(out) < size and self._streams:
+            chunk = self._streams[0].read(size - len(out))
+            if chunk:
+                out += chunk
+            else:
+                self._streams.pop(0).close()
+        return out
+
+    def close(self):
+        for stream in self._streams:
+            with contextlib.suppress(Exception):
+                stream.close()
+        self._streams = []
+
+
+def cmd_upload(args):
+    c = load_client(args)
+    if bool(args.library) == bool(args.book):
+        raise BookOrbitError("pass exactly one of --library ID or --book ID")
+    if args.folder and not args.library:
+        raise BookOrbitError("--folder only applies to --library uploads")
+    path = os.path.abspath(os.path.expanduser(args.file))
+    if not os.path.isfile(path):
+        raise BookOrbitError("file not found: %s" % args.file)
+    filename = os.path.basename(path)
+    content_type = args.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    body = MultipartBody("file", filename, path, content_type)
+    try:
+        headers = {
+            "Content-Type": body.content_type,
+            "Content-Length": str(body.size),
+        }
+        if args.library:
+            params = {"folderId": args.folder} if args.folder else None
+            result = c.request(
+                "POST", "/libraries/%s/upload" % args.library, params=params,
+                data=body, headers=headers, timeout=UPLOAD_TIMEOUT,
+            )
+            emit(args, result, md_upload(result, "library"))
+        else:
+            result = c.request(
+                "POST", "/books/%s/files" % args.book,
+                data=body, headers=headers, timeout=UPLOAD_TIMEOUT,
+            )
+            emit(args, result, md_upload(result, "book"))
+    finally:
+        body.close()
+
+
+def cmd_vocab(args, kind):
+    c = load_client(args)
+    limit = args.limit
+    max_limit = 200 if kind in ("tags", "genres") else 100
+    if limit < 1 or limit > max_limit:
+        raise BookOrbitError("--limit must be between 1 and %d" % max_limit)
+    path = {"tags": "/tags", "genres": "/genres", "authors": "/authors", "series": "/series"}[kind]
+    params = {"page": 0, "size": limit, "sort": "bookCount", "order": "desc"}
+    if args.query:
+        params["q"] = args.query
+    res = c.request("GET", path, params=params) or {}
+    items = res.get("items") or []
+    total = res.get("total", len(items))
+    label = {"tags": "Tags", "genres": "Genres", "authors": "Authors", "series": "Series"}[kind]
+    emit(args, res, md_vocab(label, items, total, args.query))
+
+
+def cmd_config(args):
+    settings = resolve_settings(args, require=False)
+    credential = None
+    if settings["api_key"]:
+        credential = {"kind": "api_key", "source": settings["api_key_source"]}
+    elif settings["session"]:
+        credential = {"kind": "session", "source": settings["session_source"]}
+    value = {
+        "config_path": config_path(),
+        "config_exists": os.path.isfile(config_path()),
+        "url": settings["url"],
+        "url_source": settings["url_source"],
+        "credential": credential,
+    }
+    emit(args, value, md_config(value))
+
+
+def cmd_setup(args):
+    url = (args.url or args.url_override or os.environ.get("BOOKORBIT_URL") or "").strip()
+    if not url:
+        if sys.stdin.isatty():
+            url = input("BookOrbit URL: ").strip()
+        else:
+            raise BookOrbitError("no URL: pass --url, set BOOKORBIT_URL, or run setup interactively")
+    if not url:
+        raise BookOrbitError("URL cannot be empty")
+    url = normalize_base_url(url)
+    key = None
+    if args.key_stdin:
+        key = sys.stdin.read().strip()
+    if not key:
+        key = os.environ.get("BOOKORBIT_API_KEY", "").strip()
+    if not key:
+        if sys.stdin.isatty():
+            key = getpass.getpass("BOOKORBIT_API_KEY: ").strip()
+        else:
+            raise BookOrbitError(
+                "no API key: set BOOKORBIT_API_KEY, pipe it with --key-stdin, or run setup interactively"
+            )
+    if not key:
+        raise BookOrbitError("API key cannot be empty")
+    client = Client(url, api_key=key)
+    user = client.request("GET", "/auth/me")
+    cfg = read_config(strict=False)
+    cfg["url"] = url
+    cfg["api_key"] = key
+    cfg.pop("session", None)
+    saved = write_config(cfg)
+    value = {"saved": saved, "url": url, "api_key_saved": True, "user": {"id": user.get("id"), "username": user.get("username")}}
+    md = "\n".join([
+        "# BookOrbit setup complete",
+        "",
+        "- Saved: `%s`" % saved,
+        "- URL: %s" % url,
+        "- Signed in as: %s (@%s)" % (user.get("name") or user.get("username"), user.get("username")),
+    ])
+    emit(args, value, md)
+
+
+def cmd_login(args):
+    settings = resolve_settings(args, require=False)
+    url = (args.url or args.url_override or settings.get("url") or "").strip()
+    if not url:
+        if sys.stdin.isatty():
+            url = input("BookOrbit URL: ").strip()
+        else:
+            raise BookOrbitError("no URL: pass --url, set BOOKORBIT_URL, or run login interactively")
+    url = normalize_base_url(url)
+    username = (args.username or os.environ.get("BOOKORBIT_USERNAME") or "").strip()
+    if not username:
+        if sys.stdin.isatty():
+            username = input("Username: ").strip()
+        else:
+            raise BookOrbitError("no username: pass --username or set BOOKORBIT_USERNAME")
+    password = None
+    if args.password_stdin:
+        password = sys.stdin.read().strip()
+    if not password:
+        password = os.environ.get("BOOKORBIT_PASSWORD", "")
+    if not password:
+        if sys.stdin.isatty():
+            password = getpass.getpass("Password: ")
+        else:
+            raise BookOrbitError("no password: pass --password-stdin, set BOOKORBIT_PASSWORD, or run interactively")
+    if not password:
+        raise BookOrbitError("password cannot be empty")
+    client = Client(url)
+    res = client.request(
+        "POST", "/auth/login",
+        body={"username": username, "password": password, "clientKind": "native", "deviceLabel": "bookorbit-cli"},
+        auth=False,
+    )
+    if not res.get("refreshToken") or not res.get("accessToken"):
+        raise BookOrbitError("login response did not include session tokens")
+    cfg = read_config(strict=False)
+    cfg["url"] = url
+    cfg.pop("api_key", None)
+    cfg["session"] = {
+        "refresh_token": res["refreshToken"],
+        "access_token": res["accessToken"],
+        "access_token_expires_at": res.get("accessTokenExpiresAt"),
+    }
+    saved = write_config(cfg)
+    user = res.get("user") or {}
+    value = {"saved": saved, "url": url, "user": {"id": user.get("id"), "username": user.get("username")}}
+    md = "\n".join([
+        "# BookOrbit login complete",
+        "",
+        "- Saved: `%s`" % saved,
+        "- URL: %s" % url,
+        "- Signed in as: %s (@%s)" % (user.get("name") or user.get("username"), user.get("username")),
+    ])
+    emit(args, value, md)
+
+
+# ── Argument parsing ─────────────────────────────────────────────────────────
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        description="BookOrbit library CLI (Markdown output; use --json for raw JSON)",
+    )
+    p.add_argument("--json", action="store_true", help="print raw JSON instead of Markdown")
+    p.add_argument("--url", dest="url_override", help="override the configured BookOrbit base URL for one call")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("whoami", help="show the signed-in account and connection status")
+    s.set_defaults(func=cmd_whoami)
+
+    s = sub.add_parser("libraries", help="list accessible libraries (ids, folders, counts)")
+    s.set_defaults(func=cmd_libraries)
+
+    b = sub.add_parser("books", help="list/filter/search books across libraries")
+    b.add_argument("query", nargs="?", help="text query matched against book metadata")
+    b.add_argument("--library", help="library id or name")
+    b.add_argument("--page", type=int, default=0)
+    b.add_argument("--size", type=int, default=25, help="page size (1-200, default 25)")
+    b.add_argument("--sort", default=None, help="sort field (title, author, series, addedAt, publishedDate, rating, readProgress, readStatus, relevance, ...)")
+    b.add_argument("--order", choices=["asc", "desc"])
+    b.add_argument("--status", help="comma-separated read statuses: " + ", ".join(READ_STATUSES))
+    b.add_argument("--author", help="comma-separated author names")
+    b.add_argument("--tag", help="comma-separated tag names")
+    b.add_argument("--genre", help="comma-separated genre names")
+    b.add_argument("--collection", help="comma-separated collection names")
+    b.add_argument("--series", help="series name (substring match)")
+    b.add_argument("--format", help="comma-separated formats, e.g. epub,pdf,m4b")
+    b.add_argument("--unread", action="store_true", help="only books never started")
+    b.add_argument("--in-progress", action="store_true", help="only books in progress")
+    b.add_argument("--finished", action="store_true", help="only finished books")
+    b.add_argument("--filter-json", help="raw BookQuery filter group JSON")
+    b.add_argument("--collapse-series", action="store_true")
+    b.add_argument("--collapse-linked", action="store_true")
+    b.set_defaults(func=cmd_books)
+
+    s = sub.add_parser("search", help="quick global search over books, authors and series")
+    s.add_argument("query")
+    s.add_argument("--library", help="library id or name")
+    s.add_argument("--limit", type=int, default=5, help="max hits per section (1-10)")
+    s.set_defaults(func=cmd_search)
+
+    s = sub.add_parser("get", help="show full metadata, description, status, note and files of a book")
+    s.add_argument("id", type=int)
+    s.set_defaults(func=cmd_get)
+
+    s = sub.add_parser("download", help="download one book file to disk")
+    s.add_argument("id", type=int)
+    s.add_argument("--file", type=int, help="file id from `get` (default: primary file)")
+    s.add_argument("-o", "--output", help="destination path")
+    s.set_defaults(func=cmd_download)
+
+    s = sub.add_parser("export", help="download several books as a zip archive")
+    s.add_argument("ids", nargs="+", type=int)
+    s.add_argument("--scope", choices=["primary", "all", "audio"], default="primary")
+    s.add_argument("-o", "--output", help="destination zip path")
+    s.set_defaults(func=cmd_export)
+
+    s = sub.add_parser("cover", help="download a book cover image")
+    s.add_argument("id", type=int)
+    s.add_argument("--medium", choices=["ebook", "audio"])
+    s.add_argument("--size", choices=["display"])
+    s.add_argument("-o", "--output", help="destination path")
+    s.set_defaults(func=cmd_cover)
+
+    u = sub.add_parser("update", help="edit book metadata (empty string clears scalars; empty list clears lists)")
+    u.add_argument("id", type=int)
+    u.add_argument("--title")
+    u.add_argument("--subtitle")
+    u.add_argument("--description")
+    u.add_argument("--publisher")
+    u.add_argument("--published-date", help="YYYY-MM-DD")
+    u.add_argument("--published-year")
+    u.add_argument("--original-published-year")
+    u.add_argument("--edition-name")
+    u.add_argument("--language")
+    u.add_argument("--page-count")
+    u.add_argument("--series-name")
+    u.add_argument("--series-index")
+    u.add_argument("--isbn10")
+    u.add_argument("--isbn13")
+    u.add_argument("--authors", help="comma-separated names (replaces the list)")
+    u.add_argument("--genres", help="comma-separated names (replaces the list)")
+    u.add_argument("--tags", help="comma-separated names (replaces the list)")
+    u.set_defaults(func=cmd_update)
+
+    s = sub.add_parser("status", help="set or show reading status for a book")
+    s.add_argument("id", type=int)
+    s.add_argument("--status", choices=READ_STATUSES)
+    s.add_argument("--started", help="YYYY-MM-DD; empty string clears")
+    s.add_argument("--finished", help="YYYY-MM-DD; empty string clears")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("progress", help="show or save reading progress for a book")
+    s.add_argument("id", type=int)
+    s.add_argument("--file", type=int, help="file id (default: primary file)")
+    s.add_argument("--percent", type=float, help="reading progress 0-100; omit to show current progress")
+    s.add_argument("--kind", choices=["text", "narration"])
+    s.add_argument("--cfi", help="EPUB CFI position")
+    s.add_argument("--page", type=int, help="page number")
+    s.add_argument("--seconds", type=float, help="audiobook position in seconds")
+    s.set_defaults(func=cmd_progress)
+
+    s = sub.add_parser("rate", help="set personal rating (0.5-5 in half steps) or clear it")
+    s.add_argument("id", type=int)
+    s.add_argument("rating", help="number or 'clear'")
+    s.set_defaults(func=cmd_rate)
+
+    s = sub.add_parser("note", help="show, set or clear the personal note for a book")
+    s.add_argument("id", type=int)
+    s.add_argument("text", nargs="?", help="note text; omit to show the current note")
+    s.add_argument("--clear", action="store_true")
+    s.set_defaults(func=cmd_note)
+
+    s = sub.add_parser("collections", help="list collections (optionally membership for book ids)")
+    s.add_argument("--book-ids", help="comma-separated book ids")
+    s.set_defaults(func=cmd_collections)
+
+    s = sub.add_parser("collection", help="show a collection and its books")
+    s.add_argument("id", type=int)
+    s.add_argument("--page", type=int, default=0)
+    s.add_argument("--size", type=int, default=25, help="page size (1-100)")
+    s.add_argument("--q", help="text filter inside the collection")
+    s.set_defaults(func=cmd_collection)
+
+    s = sub.add_parser("collection-create", help="create a collection")
+    s.add_argument("name")
+    s.add_argument("--icon", default="FolderOpen", help="icon name (default FolderOpen)")
+    s.add_argument("--description")
+    s.add_argument("--public", action="store_true")
+    s.add_argument("--sync-kobo", action="store_true")
+    s.set_defaults(func=cmd_collection_create)
+
+    s = sub.add_parser("collection-add", help="add books to a collection")
+    s.add_argument("id", type=int)
+    s.add_argument("--books", help="comma-separated book ids")
+    s.add_argument("--query-json", help='selection query JSON, e.g. \'{"q":"dune"}\' or \'{"filter":{...}}\'')
+    s.set_defaults(func=cmd_collection_add)
+
+    s = sub.add_parser("collection-remove", help="remove books from a collection")
+    s.add_argument("id", type=int)
+    s.add_argument("--books", help="comma-separated book ids")
+    s.add_argument("--query-json", help="selection query JSON")
+    s.set_defaults(func=cmd_collection_remove)
+
+    s = sub.add_parser("collection-delete", help="delete a collection permanently")
+    s.add_argument("id", type=int)
+    s.add_argument("--yes", action="store_true", help="confirm deletion")
+    s.set_defaults(func=cmd_collection_delete)
+
+    s = sub.add_parser("upload", help="upload a book file to a library, or add a file to an existing book")
+    s.add_argument("file")
+    s.add_argument("--library", type=int, help="library id to create a book in")
+    s.add_argument("--folder", type=int, help="library folder id (optional with --library)")
+    s.add_argument("--book", type=int, help="existing book id to add the file to")
+    s.add_argument("--content-type", help="override MIME type")
+    s.set_defaults(func=cmd_upload)
+
+    for kind, helptext in (
+        ("tags", "list tags by book count"),
+        ("genres", "list genres by book count"),
+        ("authors", "list authors by book count"),
+        ("series", "list series by book count"),
+    ):
+        s = sub.add_parser(kind, help=helptext)
+        s.add_argument("query", nargs="?")
+        s.add_argument("--limit", type=int, default=50)
+        s.set_defaults(func=lambda a, k=kind: cmd_vocab(a, k))
+
+    s = sub.add_parser("config", help="show resolved URL and credential source without printing secrets")
+    s.set_defaults(func=cmd_config)
+
+    sp = sub.add_parser(
+        "setup",
+        help="verify and save URL + API key to ~/.config/bookorbit-cli/config.json",
+        description="Verify and save the BookOrbit URL and API key. The URL comes from --url, "
+                    "BOOKORBIT_URL, or an interactive prompt. The key comes from --key-stdin, "
+                    "BOOKORBIT_API_KEY, or an interactive prompt (no echo).",
+    )
+    sp.add_argument("--url", help="BookOrbit URL (default: BOOKORBIT_URL env or prompt)")
+    sp.add_argument("--key-stdin", action="store_true", help="read the API key from stdin")
+    sp.set_defaults(func=cmd_setup)
+
+    sp = sub.add_parser(
+        "login",
+        help="sign in with username and password, saving a refreshable session",
+        description="Sign in with username and password (native session). The URL comes from --url, "
+                    "BOOKORBIT_URL, config, or a prompt. The password comes from --password-stdin, "
+                    "BOOKORBIT_PASSWORD, or an interactive prompt (no echo).",
+    )
+    sp.add_argument("--url", help="BookOrbit URL")
+    sp.add_argument("--username")
+    sp.add_argument("--password-stdin", action="store_true")
+    sp.set_defaults(func=cmd_login)
+    return p
+
+
+def main():
+    parser = build_parser()
+    raw = sys.argv[1:]
+    as_json = "--json" in raw
+    args = parser.parse_args([a for a in raw if a != "--json"])
+    args.json = as_json
+    try:
+        args.func(args)
+    except NeedsSetup:
+        print(
+            "BookOrbit CLI is not configured yet (no URL/credential in the environment or config file). "
+            "Run the setup command with an API key, or login with username/password, then retry:\n",
+            file=sys.stderr,
+        )
+        with contextlib.suppress(SystemExit):
+            with contextlib.redirect_stdout(sys.stderr):
+                parser.parse_args(["setup", "--help"])
+        sys.exit(1)
+    except BookOrbitError as e:
+        print("error: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
