@@ -18,7 +18,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_URL = "https://openlist.lubui.com:8443"
 DEFAULT_LOCAL_ROOT = "/local"
 
 STATES = {
@@ -88,7 +87,7 @@ def resolve_settings(require=True):
     elif cfg.get("url"):
         base, url_source = cfg["url"], "config"
     else:
-        base, url_source = DEFAULT_URL, "default"
+        base, url_source = "", None
     base = base.rstrip("/")
     if env_token:
         token, token_source = env_token, "env OPENLIST_TOKEN"
@@ -96,7 +95,7 @@ def resolve_settings(require=True):
         token, token_source = cfg["token"].strip(), "config"
     else:
         token, token_source = "", None
-    if require and not token:
+    if require and (not base or not token):
         raise NeedsSetup()
     return base, token, url_source, token_source
 
@@ -193,7 +192,7 @@ def cmd_config(args):
         print(json.dumps(value, ensure_ascii=False, indent=2))
         return
     print(f"config   {value['config_path']} ({'exists' if value['config_exists'] else 'missing'})")
-    print(f"server   {base}  (from {url_source})")
+    print(f"server   {base or 'not set'}  (from {url_source or '-'})")
     print(f"token    {'set' if token else 'not set'}  (from {token_source or '-'})")
 
 
@@ -715,7 +714,7 @@ def main(argv=None):
         return args.func(args) or 0
     except NeedsSetup:
         print(
-            "OpenList CLI is not configured yet (no token in the environment or config file). "
+            "OpenList CLI is not configured yet (no URL or token in the environment or config file). "
             "Use the setup command below to configure it, then retry the original command:\n",
             file=sys.stderr,
         )
